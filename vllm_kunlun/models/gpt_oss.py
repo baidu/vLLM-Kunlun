@@ -40,7 +40,7 @@ from vllm.model_executor.models.utils import (
     sequence_parallel_chunk,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.utils import cdiv
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionType
 
 
@@ -60,21 +60,28 @@ class OAIAttention(nn.Module):
         self.num_key_value_heads = config.num_key_value_heads
         self.hidden_size = config.hidden_size
 
+        rope_cfg = getattr(config, "rope_parameters", None)
+        if not rope_cfg or "factor" not in rope_cfg:
+            rope_cfg = config.rope_scaling
+        rope_theta = rope_cfg.get("rope_theta", getattr(config, "rope_theta", 150000.0))
+        rope_parameters = {
+            "rope_theta": rope_theta,
+            "rope_type": "yarn",
+            "factor": rope_cfg["factor"],
+            "original_max_position_embeddings": rope_cfg[
+                "original_max_position_embeddings"
+            ],
+            "beta_fast": rope_cfg["beta_fast"],
+            "beta_slow": rope_cfg["beta_slow"],
+        }
+        if "truncate" in rope_cfg:
+            rope_parameters["truncate"] = rope_cfg["truncate"]
+
         self.rotary_emb = get_rope(
             self.head_dim,
-            rotary_dim=self.head_dim,
             max_position=config.max_position_embeddings,
-            base=config.rope_theta,
             dtype=torch.float32,
-            rope_scaling={
-                "rope_type": "yarn",
-                "factor": config.rope_scaling["factor"],
-                "original_max_position_embeddings": config.rope_scaling[
-                    "original_max_position_embeddings"
-                ],
-                "beta_fast": config.rope_scaling["beta_fast"],
-                "beta_slow": config.rope_scaling["beta_slow"],
-            },
+            rope_parameters=rope_parameters,
             is_neox_style=True,
         )
 
@@ -87,7 +94,7 @@ class OAIAttention(nn.Module):
         self.q_size = self.num_attention_heads * self.head_dim // tp_size
         self.kv_size = self.num_key_value_heads * self.head_dim // tp_size
         self.scaling = self.head_dim**-0.5
-        self.rope_theta = config.rope_theta
+        self.rope_theta = rope_theta
 
         self.qkv = QKVParallelLinear(
             hidden_size=self.hidden_size,
@@ -263,8 +270,11 @@ class GptOssModel(nn.Module):
         )
         self.aux_hidden_state_layers = tuple[int, ...]()
 
-    def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embedding(input_ids)
+
+    def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_input_ids(input_ids)
 
     def forward(
         self,
@@ -277,7 +287,7 @@ class GptOssModel(nn.Module):
             if inputs_embeds is not None:
                 x = inputs_embeds
             else:
-                x = self.get_input_embeddings(input_ids)
+                x = self.embed_input_ids(input_ids)
 
             residual = None
         else:
@@ -690,8 +700,11 @@ class GptOssForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         num_layers = len(self.model.layers)
         return (2, num_layers // 2, num_layers - 3)
 
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids)
+
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.model.get_input_embeddings(input_ids)
+        return self.embed_input_ids(input_ids)
 
     def forward(
         self,
