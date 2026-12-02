@@ -35,6 +35,13 @@ class DMTPAttention(DFlash2Qwen3Attention):
     # Set only for the eager boundary path. Indices point strictly before A.
     context_pages = None
 
+    def forward(self, positions, hidden_states):
+        assert (
+            self.context_pages is None
+            or getattr(self.attn, "_kunlun_dflash_graph_buffers", None) is None
+        ), "DMTP boundary attention cannot use graph buffers"
+        return super().forward(positions, hidden_states)
+
     def attend(self, q, k, v):
         if self.context_pages is None:
             return super().attend(q, k, v)
@@ -87,8 +94,32 @@ class DMTPBackbone(DFlash2Qwen3Model):
         super().__init__(
             vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
         )
+        # Keep full-attention KV and native window settings unchanged. The
+        # speculator supplies one shared history mask for the entire block.
+        window = cfg["swa_window_size"]
+        if type(window) is not int or window <= 0:
+            raise ValueError("DMTP requires a positive integer block window")
+        self.block_window = (
+            window
+            if self._supports_block_mask(len(cfg["draft_layer_context_windows"]))
+            else None
+        )
         self.mtp_prefix_conditioner = T1Conditioner(
             config.hidden_size, cfg["mtp_prefix_rank"], cfg["mtp_prefix_eps"]
+        )
+
+    def _supports_block_mask(self, num_layers):
+        if len(self.layers) != num_layers:
+            return False
+        try:
+            from vllm_kunlun.v1.attention.backends.kunlun_attn import (
+                KunlunAttentionImpl,
+            )
+        except ImportError:
+            return False
+        return all(
+            isinstance(getattr(layer.self_attn.attn, "impl", None), KunlunAttentionImpl)
+            for layer in self.layers
         )
 
 
