@@ -674,6 +674,10 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
             and spec_sequence_masks is None
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes == num_actual_tokens
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and num_actual_tokens * self.A_log.numel() <= 16_384
+            and attn_metadata.num_decodes < 2_048
             and mixed_qkv_non_spec is not None
             and mixed_qkv_non_spec.is_cuda
             and mixed_qkv_non_spec.dtype == torch.float16
