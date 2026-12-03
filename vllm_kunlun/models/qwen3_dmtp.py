@@ -35,6 +35,12 @@ class DMTPAttention(DFlash2Qwen3Attention):
     # Set only for the eager boundary path. Indices point strictly before A.
     context_pages = None
 
+    def forward(self, positions, hidden_states):
+        assert self.context_pages is None or getattr(
+            self.attn, "_kunlun_dflash_graph_buffers", None
+        ) is None, "DMTP boundary attention cannot use graph buffers"
+        return super().forward(positions, hidden_states)
+
     def attend(self, q, k, v):
         if self.context_pages is None:
             return super().attend(q, k, v)
@@ -87,9 +93,27 @@ class DMTPBackbone(DFlash2Qwen3Model):
         super().__init__(
             vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
         )
+        self.uses_backend_swa = self._bind_backend_swa(
+            int(cfg["swa_window_size"]), len(cfg["draft_layer_context_windows"])
+        )
         self.mtp_prefix_conditioner = T1Conditioner(
             config.hidden_size, cfg["mtp_prefix_rank"], cfg["mtp_prefix_eps"]
         )
+
+    def _bind_backend_swa(self, window, num_layers):
+        if window <= 0 or window % 64 or len(self.layers) != num_layers:
+            return False
+        try:
+            from vllm_kunlun.v1.attention.backends.kunlun_attn import KunlunAttentionImpl
+        except ImportError:
+            return False
+        impls = [getattr(layer.self_attn.attn, "impl", None) for layer in self.layers]
+        if not all(isinstance(impl, KunlunAttentionImpl) for impl in impls):
+            return False
+        # Keep the full-attention KV spec and apply SWA only in the kernel.
+        for impl in impls:
+            impl.sliding_window = window
+        return True
 
 
 class DMTPDraft(DFlash2Qwen3ForCausalLM):
