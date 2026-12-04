@@ -41,6 +41,9 @@ class KunlunRotaryEmbedding(RotaryEmbedding):
     def __init__(self, *args, **kwargs):
         global _oot_rotary_init_logged
         super().__init__(*args, **kwargs)
+        from vllm_kunlun.ops._kunlun_ops import KunlunOps
+
+        self._kunlun_ops = KunlunOps
         if not _oot_rotary_init_logged:
             logger.info(
                 "[KunlunOOT] KunlunRotaryEmbedding.__init__ called (OOT instantiation)"
@@ -55,7 +58,7 @@ class KunlunRotaryEmbedding(RotaryEmbedding):
         offsets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Kunlun-optimized forward_oot using Kunlun RoPE kernels."""
-        from vllm_kunlun.ops._kunlun_ops import KunlunOps as ops
+        ops = self._kunlun_ops
 
         if (
             self.cos_sin_cache.device != query.device

@@ -783,6 +783,17 @@ def _apply_moe_runner(module: ModuleType) -> None:
     patch_moe_runner(module)
 
 
+def _qwen3_moe_attention_applied(module: ModuleType) -> bool:
+    cls = getattr(module, "Qwen3MoeAttention", None)
+    return cls is None or getattr(cls, "_kunlun_fused_qkv", False)
+
+
+def _apply_qwen3_moe_attention(module: ModuleType) -> None:
+    from vllm_kunlun.models.qwen3_moe import KunlunQwen3MoeAttention
+
+    module.Qwen3MoeAttention = KunlunQwen3MoeAttention
+
+
 # (target module, is_applied, apply_patch) triples registered by import_hooks.
 DEFAULT_HOOKS = (
     ("vllm.config.vllm", _mrv2_gate_applied, _apply_mrv2_gate),
@@ -790,6 +801,11 @@ DEFAULT_HOOKS = (
         "vllm.model_executor.layers.fused_moe.runner.moe_runner",
         _moe_runner_applied,
         _apply_moe_runner,
+    ),
+    (
+        "vllm.model_executor.models.qwen3_moe",
+        _qwen3_moe_attention_applied,
+        _apply_qwen3_moe_attention,
     ),
     (
         "vllm.v1.core.sched.scheduler",
