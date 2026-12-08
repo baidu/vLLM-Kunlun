@@ -82,11 +82,18 @@ class KunlunQwen3MoeAttention(Qwen3MoeAttention):
         self._use_fused_qkv = (
             isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
             and weight is not None
-            and weight.dtype == torch.float16
-            and tuple(weight.shape) == (2560, 2048)
-            and self.num_heads == 16
-            and self.num_kv_heads == 2
-            and self.head_dim == 128
+            and weight.dtype in (torch.float16, torch.bfloat16)
+            and weight.ndim == 2
+            and self.num_heads > 0
+            and 0 < self.num_kv_heads <= 64
+            and 0 < self.head_dim <= 256
+            and self.head_dim % 2 == 0
+            and weight.shape[0]
+            == (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
+            and self.q_norm.weight.numel() == self.head_dim
+            and self.k_norm.weight.numel() == self.head_dim
+            and self.q_norm.weight.dtype == weight.dtype
+            and self.k_norm.weight.dtype == weight.dtype
             and rotary.is_neox_style
             and rotary.rotary_dim == self.head_dim
             and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon

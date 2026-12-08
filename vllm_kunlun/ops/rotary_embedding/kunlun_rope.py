@@ -58,18 +58,16 @@ class KunlunRotaryEmbedding(RotaryEmbedding):
         offsets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Kunlun-optimized forward_oot using Kunlun RoPE kernels."""
-        ops = self._kunlun_ops
-
         if (
             self.cos_sin_cache.device != query.device
             or self.cos_sin_cache.dtype != query.dtype
         ):
             self.cos_sin_cache = self.cos_sin_cache.to(query.device, dtype=query.dtype)
 
-        # ops.rotary_embedding()/batched_rotary_embedding()
+        # rotary_embedding()/batched_rotary_embedding()
         # are in-place operations that update the query and key tensors.
         if offsets is not None:
-            batched_rotary = getattr(ops, "batched_rotary_embedding", None)
+            batched_rotary = getattr(self._kunlun_ops, "batched_rotary_embedding", None)
             if batched_rotary is not None:
                 batched_rotary(
                     positions,
@@ -91,7 +89,7 @@ class KunlunRotaryEmbedding(RotaryEmbedding):
                     offsets=offsets,
                 )
         else:
-            query, key = ops.rotary_embedding(
+            query, key = self._kunlun_ops.rotary_embedding(
                 positions,
                 query,
                 key,

@@ -62,10 +62,8 @@ class KunlunUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         directly with (layer, hidden_states, router_logits), bypassing
         the default routing logic.
         """
-        ops = self._kunlun_ops
-
         if self.moe.use_ep:
-            return ops.fused_moe_ep(
+            return self._kunlun_ops.fused_moe_ep(
                 x,
                 layer.w13_weight,
                 layer.w2_weight,
@@ -79,7 +77,7 @@ class KunlunUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 topk_group=layer.topk_group,
             )
         else:
-            return ops.fused_moe(
+            return self._kunlun_ops.fused_moe(
                 x,
                 layer.w13_weight,
                 layer.w2_weight,
@@ -104,8 +102,7 @@ def _native_state(runner):
     layer = runner.routed_experts
     gate = runner.gate
     supported = (
-        config.tp_size == 2
-        and config.dp_size == 1
+        config.dp_size == 1
         and config.pcp_size == 1
         and not config.use_ep
         and not config.is_sequence_parallel
@@ -121,25 +118,42 @@ def _native_state(runner):
         and isinstance(layer.quant_method, KunlunUnquantizedFusedMoEMethod)
         and not layer.use_grouped_topk
         and layer.scoring_func == "softmax"
-        and layer.renormalize
-        and config.experts_per_token == 8
         and layer.e_score_correction_bias is None
         and all(getattr(layer, name, None) is None for name in ("w13_bias", "w2_bias"))
-        and tuple(gate.weight.shape) == (128, 2048)
-        and tuple(layer.w13_weight.shape) == (128, 768, 2048)
-        and tuple(layer.w2_weight.shape) == (128, 2048, 384)
+        and gate.weight.ndim == 2
+        and layer.w13_weight.ndim == 3
+        and layer.w2_weight.ndim == 3
+        and gate.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and all(
-            weight.dtype == torch.float16 and weight.is_contiguous()
+            weight.dtype == layer.w13_weight.dtype and weight.is_contiguous()
             for weight in (layer.w13_weight, layer.w2_weight)
         )
+        and layer.w13_weight.dtype in (torch.float16, torch.bfloat16)
     )
     if not supported:
+        return None
+    # TP shards the intermediate dimension. Infer the local dimensions instead
+    # of tying the native operator to one model size or tensor-parallel degree.
+    experts, hidden_dim = gate.weight.shape
+    intermediate_dim = layer.w2_weight.shape[2]
+    if not (
+        experts > 0
+        and hidden_dim > 0
+        and intermediate_dim > 0
+        and config.num_experts == experts
+        and 0 < config.experts_per_token <= experts
+        and tuple(layer.w13_weight.shape) == (experts, 2 * intermediate_dim, hidden_dim)
+        and tuple(layer.w2_weight.shape) == (experts, hidden_dim, intermediate_dim)
+    ):
         return None
     return (
         gate.weight.detach().float().contiguous(),
         layer.w13_weight,
         layer.w2_weight,
         kunlun_ops.moe_ffn_block,
+        experts,
+        config.experts_per_token,
+        layer.renormalize,
     )
 
 
@@ -194,22 +208,22 @@ def patch_moe_runner(module) -> None:
             state = self._kunlun_native_state
             if (
                 state is not None
-                and hidden_states.dtype == torch.float16
+                and hidden_states.dtype == state[1].dtype
                 and hidden_states.ndim == 2
-                and hidden_states.shape[1] == 2048
+                and hidden_states.shape[1] == state[1].shape[2]
                 and hidden_states.is_contiguous()
             ):
-                gate, w1, w2, operation = state
+                gate, w1, w2, operation, experts, top_k, renormalize = state
                 output = torch.empty_like(hidden_states)
                 status = operation(
                     output,
                     hidden_states,
-                    128,
-                    8,
+                    experts,
+                    top_k,
                     gate,
                     w1,
                     w2,
-                    renormalize=True,
+                    renormalize=renormalize,
                     use_grouped_topk=False,
                     scoring_func="softmax",
                 )
