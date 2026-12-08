@@ -14,6 +14,21 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
 
+SWA_KWARGS = ("swa_left", "swa_right")
+
+
+def missing_prefill_attention_kwargs(required):
+    op = getattr(kunlun_ops, "prefill_attention", None)
+    # A CustomOpDef has a generic __call__, so inspect its original function.
+    parameters = inspect.signature(getattr(op, "_init_fn", op)).parameters
+    return [
+        name
+        for name in required
+        if name not in parameters
+        or parameters[name].kind
+        not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ]
+
 
 class DFlash2CudaGraphManager(CudaGraphManager):
     """Capture context KV, query forward and greedy selection together.
@@ -106,39 +121,37 @@ class DFlash2CudaGraphManager(CudaGraphManager):
                     f"unsupported_draft_backend: {group.backend.__name__}"
                 )
                 return False
+        swa_windows = set()
         for layer in layers:
             if layer.query_quant is not None or layer.calculate_kv_scales:
                 self._disable_capture(
                     f"query_quant_or_dynamic_kv_scales: {layer.layer_name}"
                 )
                 return False
-        op = getattr(kunlun_ops, "prefill_attention", None)
-        # torch.library.custom_op returns a CustomOpDef with a generic __call__;
-        # inspect its original Python function, including functools.wraps chains.
-        fn = getattr(op, "_init_fn", op)
+            window = layer.impl.sliding_window
+            if window is not None:
+                if window <= 0 or window % 32:
+                    raise RuntimeError(
+                        f"DFlash2 FULL graph requires a positive SWA window aligned "
+                        f"to 32 for {layer.layer_name}, got {window}"
+                    )
+                swa_windows.add(window)
+        required = ("max_query_len", "max_context_len")
+        if swa_windows:
+            required += SWA_KWARGS
         location = getattr(kunlun_ops, "__file__", "<unknown>")
         try:
-            parameters = inspect.signature(fn).parameters
+            missing = missing_prefill_attention_kwargs(required)
         except (TypeError, ValueError) as exc:
             raise RuntimeError(
                 f"Cannot verify DFlash2 graph prefill_attention signature; kunlun_ops={location}"
             ) from exc
-        required = ("max_query_len", "max_context_len")
-        missing = [
-            name
-            for name in required
-            if name not in parameters
-            or parameters[name].kind
-            not in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-        ]
         if missing:
             raise RuntimeError(
                 f"DFlash2 FULL graph requires prefill_attention keyword arguments {missing}; "
                 f"kunlun_ops={location}. Install matching Python and native operator binaries."
             )
+        self._swa_windows = sorted(swa_windows)
         return True
 
     def dispatch(self, num_reqs, num_tokens, uniform_token_count, num_active_loras=0):
@@ -249,8 +262,10 @@ class DFlash2CudaGraphManager(CudaGraphManager):
             create_forward, "Capturing DFlash2 proposals"
         )
         logger.info(
-            "Captured %d DFlash2 proposal FULL graphs; request_sizes=%s aux_context_in_graph=%s",
+            "Captured %d DFlash2 proposal FULL graphs; request_sizes=%s "
+            "aux_context_in_graph=%s swa_windows=%s",
             len(self.graphs),
             sorted(desc.num_reqs for desc in self.graphs),
             spec._aux_staging is not None,
+            self._swa_windows,
         )

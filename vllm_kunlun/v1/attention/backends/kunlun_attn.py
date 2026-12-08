@@ -909,9 +909,18 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
             if self.sliding_window is not None:
                 swa_left, swa_right = self.sliding_window, 0
             if not prefill_meta.causal:
-                max_kv_len = int(torch.diff(prefill_meta.kv_lod_cpu).max())
+                max_kv_len = (
+                    prefill_meta.max_kv_len
+                    if prefill_meta.use_static_lod_bounds
+                    else int(torch.diff(prefill_meta.kv_lod_cpu).max())
+                )
                 page_size = key_cache.shape[2]
                 num_pages = max(1, (max_kv_len + page_size - 1) // page_size)
+                if num_pages > tmp_block_tables.shape[1]:
+                    raise ValueError(
+                        f"Paged prefill needs {num_pages} KV pages per request, "
+                        f"but the block table has {tmp_block_tables.shape[1]} columns"
+                    )
                 # XFA infers page bounds from width and requires dense rows.
                 tmp_block_tables = tmp_block_tables[:, :num_pages].contiguous()
                 swa_right = swa_left

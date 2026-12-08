@@ -2,10 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DMTP scheduler isolation and cached-prefill metadata contracts on CPU."""
 
-import importlib.util
-import logging
-from contextlib import contextmanager, nullcontext
-from pathlib import Path
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
@@ -211,54 +208,6 @@ def test_dmtp_detection_is_narrow(spec, expected):
 
 
 @pytest.fixture
-def dmtp(stub_module_tree):
-    class BaseSpeculator:
-        @classmethod
-        def _validate_config(cls, config):
-            pass
-
-    for name, attrs in {
-        "kunlun_ops": {},
-        "safetensors": {"safe_open": None},
-        "vllm.compilation.backends": {"set_model_tag": nullcontext},
-        "vllm.config": {"set_current_vllm_config": nullcontext},
-        "vllm.config.compilation": {"CUDAGraphMode": SimpleNamespace(NONE=0)},
-        "vllm.distributed": {"get_tp_group": None},
-        "vllm.forward_context": {"set_forward_context": nullcontext},
-        "vllm.logger": {"init_logger": logging.getLogger},
-        "vllm.model_executor.model_loader.utils": {
-            "process_weights_after_loading": None
-        },
-        "vllm.model_executor.models.qwen3_5_mtp": {
-            "Qwen3_5MultiTokenPredictor": object
-        },
-        "vllm.utils.torch_utils": {"set_default_torch_dtype": nullcontext},
-        "vllm.v1.worker.gpu.attn_utils": {
-            "build_attn_metadata": None,
-            "init_attn_backend": None,
-        },
-        "vllm.v1.worker.gpu.cudagraph_utils": {
-            "AttentionState": lambda *args: args,
-            "CudaGraphManager": object,
-        },
-        "vllm_kunlun.v1.worker.gpu.spec_decode.dflash2.speculator": {
-            "DFlash2Speculator": BaseSpeculator
-        },
-    }.items():
-        stub_module_tree(name, **attrs)
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "vllm_kunlun/v1/worker/gpu/spec_decode/dmtp.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "vllm_kunlun.v1.worker.gpu.spec_decode._prefix_test", path
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.fixture
 def valid_config():
     cfg = dict(
         input_layout=["A", "T1"] + ["MASK"] * 6,
@@ -444,6 +393,7 @@ def test_cached_context_window_respects_allocated_pages(dmtp):
     spec = dmtp.DMTPSpeculator.__new__(dmtp.DMTPSpeculator)
     spec.window, spec.max_model_len, spec.num_query_per_req = 4096, 20480, 8
     spec.device, spec.separate_query = "cpu", False
+    spec._graph_swa_enabled, spec._separate_query_logged = False, set()
     spec.draft_kv_cache_group_ids, spec._layer_group_idx = [0], [0]
     spec.query_offsets = torch.arange(8)
     attn = SimpleNamespace(context_pages=None)
