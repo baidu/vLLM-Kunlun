@@ -64,7 +64,12 @@ def _conv_only_context(self, kv_cache_config, forward_context, block_tables):
     conv_context = {}
     for group_idx, gid in enumerate(self.mamba_group_ids):
         for name in kv_cache_config.kv_cache_groups[gid].layer_names:
-            conv, state, keys, values, decay, pending = forward_context[name].kv_cache
+            cache = forward_context[name].kv_cache
+            if len(cache) != 6:
+                raise ValueError(
+                    f"Expected 6 compact GDN cache tensors for {name}, got {len(cache)}"
+                )
+            conv, state, keys, values, decay, pending = cache
             buffers = (state, keys, values, decay, pending)
             # The compact ABI uses padded page strides but contiguous rows.
             for buf in buffers:
@@ -111,8 +116,19 @@ def _initialize_from_forward_context(original):
         if self.is_initialized and hasattr(self, "_kunlun_align_buffers"):
             return
         self._kunlun_gdn_ops = None
-        spec = kv_cache_config.kv_cache_groups[self.mamba_group_ids[0]].kv_cache_spec
-        if len(spec.shapes) == 6 and spec.num_speculative_blocks == 0:
+        specs = (
+            kv_cache_config.kv_cache_groups[gid].kv_cache_spec
+            for gid in self.mamba_group_ids
+        )
+        compact = [
+            len(spec.shapes) == 6 and spec.num_speculative_blocks == 0 for spec in specs
+        ]
+        if any(compact):
+            if not all(compact):
+                raise ValueError(
+                    "Mamba align does not support mixed compact and non-compact "
+                    "cache groups"
+                )
             forward_context = _conv_only_context(
                 self, kv_cache_config, forward_context, block_tables
             )

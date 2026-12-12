@@ -137,6 +137,41 @@ def test_compact_layers_keep_conv_and_recurrent_state_in_order(
     assert accepted.tolist() == [1] * 8
 
 
+@pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+def test_align_rejects_mixed_mamba_layouts_in_both_orders(mamba, order):
+    context = make_context(mamba)
+    context.is_initialized = False
+    context.mamba_group_ids = order
+    groups = [
+        SimpleNamespace(
+            kv_cache_spec=SimpleNamespace(shapes=((),) * size, num_speculative_blocks=0)
+        )
+        for size in (2, 6)
+    ]
+    with pytest.raises(ValueError, match="mixed compact and non-compact"):
+        context.initialize_from_forward_context(
+            SimpleNamespace(kv_cache_groups=groups), {}, (), []
+        )
+    assert not context.is_initialized
+
+
+def test_align_checks_compact_layer_cache_before_unpacking(mamba, stub_module):
+    stub_module("kunlun_ops")
+    context = make_context(mamba)
+    context.is_initialized = False
+    group = SimpleNamespace(
+        kv_cache_spec=SimpleNamespace(shapes=((),) * 6, num_speculative_blocks=0),
+        layer_names=["gdn"],
+    )
+    with pytest.raises(ValueError, match="6 compact GDN cache tensors for gdn, got 2"):
+        context.initialize_from_forward_context(
+            SimpleNamespace(kv_cache_groups=[group]),
+            {"gdn": SimpleNamespace(kv_cache=(None, None))},
+            (),
+            [],
+        )
+
+
 def test_real_module_registers_existing_entry_points_once(mamba):
     module, upstream = (mamba.module, mamba.upstream)
     context = upstream.MambaSpecDecodeGPUContext

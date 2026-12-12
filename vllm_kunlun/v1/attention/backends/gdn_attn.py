@@ -59,6 +59,7 @@ def get_gdn_sdnn_cache_spec(
 
     # A tree needs a state per branch. This verifier commits one linear prefix.
     backend = config.attention_config.backend
+    conv_channels = 2 * key_heads * head_dims[0] + value_heads * head_dims[1]
     if (
         getattr(speculative, "speculative_token_tree", None)
         or getattr(speculative, "tree_choices", None)
@@ -69,6 +70,9 @@ def get_gdn_sdnn_cache_spec(
         or spec.dtypes[1] != torch.float16
         or head_dims != (128, 128)
         or not (0 < key_heads <= value_heads <= 48 and value_heads % key_heads == 0)
+        # Compact convolution kernels expect [state length, channels] pages.
+        or len(spec.shapes[0]) != 2
+        or spec.shapes[0][1] != conv_channels
         or spec.page_size_padded is None
     ):
         return spec
@@ -202,6 +206,16 @@ def build_spec_pad_indices(
         + pos
     )[real_mask]
     return pad_gather_idx.to(torch.int32), unpad_idx.to(torch.int32)
+
+
+def _check_accepted_rows(counts: torch.Tensor, rows_cpu: torch.Tensor) -> None:
+    # nonzero() preserves batch order. Trailing fresh or padded requests
+    # need no counts, but all selected rows must be covered.
+    required = int(rows_cpu[-1]) + 1
+    if counts.numel() < required:
+        raise ValueError(
+            f"Expected at least {required} accepted token counts, got {counts.numel()}"
+        )
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
@@ -339,6 +353,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
         batch_accepted = num_accepted_tokens
+        if self.compact_gdn and batch_accepted is not None and batch_accepted.ndim != 1:
+            raise ValueError(
+                "Compact GDN requires a 1D tensor of accepted token counts"
+            )
         if spec_sequence_masks is None:
             (
                 num_decodes,
@@ -449,8 +467,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     out=non_spec_query_start_loc_cpu[1:],
                 )
 
-            assert num_accepted_tokens is not None
-            num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+            if num_accepted_tokens is None:
+                raise ValueError("Speculative GDN requires accepted token counts")
+            if (
+                self.compact_gdn
+                and num_accepted_tokens.numel() != spec_sequence_masks_cpu.numel()
+            ):
+                # A longer backing buffer or omitted padding cannot be indexed
+                # with the batch mask. Validate the actual spec rows first.
+                spec_rows = spec_sequence_masks_cpu.nonzero(as_tuple=True)[0]
+                _check_accepted_rows(num_accepted_tokens, spec_rows)
+                num_accepted_tokens = num_accepted_tokens.index_select(
+                    0, spec_rows.to(query_start_loc.device, non_blocking=True)
+                )
+            else:
+                num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
             padding = build_spec_pad_indices(
                 query_lens_cpu[spec_sequence_masks_cpu], self.num_spec + 1
             )
@@ -555,6 +586,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             and num_spec_decodes == 0
             and batch_size <= self.decode_cudagraph_max_bs
         )
+        live_decodes = num_decodes
         if ordinary_decode_graph:
             self.non_spec_query_start_loc[: num_decodes + 1].copy_(
                 non_spec_query_start_loc[: num_decodes + 1], non_blocking=True
@@ -562,6 +594,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             # fill_ with a device scalar extracts its value on the host. The
             # matching CPU query boundaries are already available here.
             non_spec_num_query_tokens = int(non_spec_query_start_loc_cpu[-1])
+            # Upstream can count zero-length padding as decodes. Only the
+            # leading one-token requests may retire a pending prefix.
+            live_decodes = min(num_decodes, non_spec_num_query_tokens)
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
             non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
 
@@ -582,21 +617,26 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                         (~history).to(device, non_blocking=True).view(-1, 1, 1, 1)
                     )
                 if batch_accepted is not None:
+                    batch_rows = history_rows
+                    if spec_sequence_masks_cpu is not None:
+                        non_spec_rows = (~spec_sequence_masks_cpu).nonzero(
+                            as_tuple=True
+                        )[0]
+                        batch_rows = non_spec_rows[history_rows]
+                    _check_accepted_rows(batch_accepted, batch_rows)
                     if not all_history:
                         prefill_history_rows = history_rows.to(
                             device, non_blocking=True
                         )
                     if all_history and spec_sequence_masks_cpu is None:
-                        non_spec_accepted = batch_accepted
+                        non_spec_accepted = batch_accepted[
+                            : history.numel()
+                        ].contiguous()
                     elif spec_sequence_masks_cpu is None:
                         non_spec_accepted = batch_accepted.index_select(
                             0, prefill_history_rows
                         )
                     else:
-                        non_spec_rows = (~spec_sequence_masks_cpu).nonzero(
-                            as_tuple=True
-                        )[0]
-                        batch_rows = non_spec_rows[history_rows]
                         non_spec_accepted = batch_accepted.index_select(
                             0, batch_rows.to(device, non_blocking=True)
                         )
@@ -618,15 +658,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     )
                     self._prefill_zeros[stream] = zeros
                 prefill_zero_state = zeros[:rows]
-        elif self.compact_gdn and num_decodes and batch_accepted is not None:
+        elif self.compact_gdn and live_decodes and batch_accepted is not None:
             # Ordinary FULL decode replays with different slots and accept
             # counts at the same addresses.
-            live = min(num_decodes, batch_accepted.numel())
+            live = min(live_decodes, batch_accepted.numel())
             rows = batch_size if ordinary_decode_graph else live
             non_spec_commit_live = live
             non_spec_accepted = self.num_accepted_tokens[:rows]
             non_spec_accepted[:live].copy_(batch_accepted[:live], non_blocking=True)
             non_spec_accepted[live:].zero_()
+        elif self.compact_gdn and ordinary_decode_graph:
+            # Capture recorded a commit even if this replay has no handoff.
+            self.num_accepted_tokens[:batch_size].zero_()
         attn_metadata = GDNAttentionMetadata(
             non_spec_accepted=non_spec_accepted,
             non_spec_commit_live=non_spec_commit_live,
@@ -694,6 +737,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         # CUDA Graph replay uses this group's state buffers.
         batch_size = m.num_actual_tokens
+        ordinary_decode_graph = (
+            self.use_full_cuda_graph
+            and m.num_prefills == 0
+            and m.num_spec_decodes == 0
+            and batch_size <= self.decode_cudagraph_max_bs
+        )
         if (
             self.use_full_cuda_graph
             and m.num_prefills == 0
@@ -717,18 +766,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_conv_indices[num_spec_decodes:].fill_(
                 -1 if self.compact_gdn else NULL_BLOCK_ID
             )
-        elif (
-            self.use_full_cuda_graph
-            and m.num_prefills == 0
-            and m.num_spec_decodes == 0
-            and batch_size <= self.decode_cudagraph_max_bs
-        ):
+        elif ordinary_decode_graph:
             assert non_spec_indices is not None
-            self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
-                non_spec_indices[: m.num_decodes], non_blocking=True
+            live = m.num_decodes
+            if self.compact_gdn:
+                # The ordinary convolution also writes through its own slot
+                # vector, independently of the commit buffer below.
+                live = min(live, int(m.non_spec_query_start_loc_cpu[-1]))
+            self.non_spec_state_indices_tensor[:live].copy_(
+                non_spec_indices[:live], non_blocking=True
             )
             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
-            non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
+            non_spec_indices[live:].fill_(NULL_BLOCK_ID)
 
         non_spec_commit_slots = prefill_state_slots = None
         if self.compact_gdn and m.num_prefills:
@@ -741,6 +790,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     if m.prefill_history_rows is not None:
                         non_spec_commit_slots = non_spec_commit_slots.index_select(
                             0, m.prefill_history_rows
+                        )
+                    if non_spec_commit_slots.shape != m.non_spec_accepted.shape:
+                        raise ValueError(
+                            "GDN prefill slots and accepted counts must match"
                         )
                     non_spec_commit_slots = non_spec_commit_slots.masked_fill(
                         non_spec_commit_slots == NULL_BLOCK_ID, -1
@@ -758,6 +811,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             live_slots.copy_(non_spec_indices[:live], non_blocking=True)
             live_slots.masked_fill_(live_slots == NULL_BLOCK_ID, -1)
             non_spec_commit_slots[live:].fill_(-1)
+        elif self.compact_gdn and ordinary_decode_graph:
+            # Counts are shared across groups, but each captured slot buffer
+            # must be invalidated. Even a zero-count commit retires pending.
+            self._non_spec_commit_slots[:batch_size].fill_(-1)
 
         return replace(
             m,

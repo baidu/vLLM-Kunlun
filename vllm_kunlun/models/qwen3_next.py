@@ -92,6 +92,7 @@ from vllm.transformers_utils.configs import Qwen3NextConfig
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 from vllm_kunlun.ops._kunlun_ops import KunlunOps as ops
 from vllm_kunlun.ops.fla import (
@@ -259,6 +260,44 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             final_hidden_states = final_hidden_states[:num_tokens]
 
         return final_hidden_states.view(orig_shape)
+
+
+def _align_conv_state_for_handoff(
+    conv_state: torch.Tensor,
+    slots: torch.Tensor,
+    accepted: torch.Tensor,
+    pending: torch.Tensor,
+    history_len: int,
+) -> None:
+    """Move each accepted speculative window to the ordinary convolution origin."""
+    if not slots.numel() or history_len == 0:
+        return
+    # Compact SD pages have history_len + K rows, possibly padded between slots.
+    num_slots, state_len, _ = conv_state.shape
+    max_offset = state_len - history_len
+    if max_offset <= 0:
+        return
+
+    valid = (slots > 0) & (slots < num_slots)
+    safe_slots = torch.where(valid, slots, 0).long()
+    previous = pending.index_select(0, safe_slots)
+    # Match gdn_commit_project. An align snapshot may have already materialized
+    # both states and retired pending. An accepted count of one needs no shift.
+    move = valid & (accepted > 1) & (accepted <= previous) & (previous <= max_offset + 1)
+    offsets = torch.where(move, accepted - 1, 0).long()
+    positions = offsets[:, None] + torch.arange(history_len, device=slots.device)
+    window = conv_state[safe_slots[:, None], positions]
+
+    # Stage overlapping windows before writing. The cache kernel skips -1
+    # destinations, avoiding any writes to the null page during graph replay.
+    # The compact verifier requires 128-wide heads.
+    kunlun_ops.reshape_and_cache_flash(
+        window.view(slots.numel(), -1, 128),
+        None,
+        conv_state[:, :history_len].view(num_slots, 1, -1, 128),
+        None,
+        torch.where(move, slots, -1),
+    )
 
 
 class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
@@ -652,6 +691,18 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 mixed_qkv_spec = mixed_qkv_spec.index_select(
                     0, attn_metadata.spec_unpad_idx)
 
+        # Ordinary decode and prefill both consume the window at offset zero.
+        # Read pending before the recurrent commit below retires it.
+        handoff = compact and attn_metadata.non_spec_accepted is not None
+        if handoff:
+            _align_conv_state_for_handoff(
+                conv_state,
+                attn_metadata.non_spec_commit_slots,
+                attn_metadata.non_spec_accepted,
+                pending,
+                conv_weights.size(1) - 1,
+            )
+
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
             # - "cache_indices" updates the conv_state cache in positions
@@ -680,13 +731,14 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 conv_state_indices=non_spec_state_indices_tensor[
                     : attn_metadata.num_decodes
                 ],
+                pad_slot_id=NULL_BLOCK_ID if compact else PAD_SLOT_ID,
                 validate_data=True,
             )
         else:
             mixed_qkv_non_spec = None
 
         # Commit accepted prefixes before packed decode can return early.
-        if compact and attn_metadata.non_spec_accepted is not None:
+        if handoff:
             kunlun_ops.gdn_commit_accepted(
                 attn_metadata.non_spec_commit_slots, attn_metadata.non_spec_accepted,
                 ssm_state, keys, values, decay, pending, self.num_spec + 1,

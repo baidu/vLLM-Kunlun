@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exercise single-slot GDN layout selection and state handoff on CPU."""
 
+import ast
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -87,7 +89,7 @@ def target(load_kunlun_override, stub_module, stub_module_tree):
 
     spec = MambaSpec(
         block_size=128,
-        shapes=((4, 512), (8, 128, 128)),
+        shapes=((6, 2048), (8, 128, 128)),
         dtypes=(torch.float16, torch.float16),
         page_size_padded=2**20,
         num_speculative_blocks=3,
@@ -106,11 +108,13 @@ def target(load_kunlun_override, stub_module, stub_module_tree):
         return backend.get_gdn_sdnn_cache_spec(cache_spec, config, **vars(dimensions))
 
     return SimpleNamespace(
+        backend=backend,
         dimensions=dimensions,
         config=config,
         spec=spec,
         select=select,
         operators=operators,
+        metadata_cls=backend.GDNAttentionMetadata,
         builder_cls=backend.GDNAttentionMetadataBuilder,
     )
 
@@ -173,6 +177,7 @@ def test_other_proposers_keep_the_original_layout(target, method, architectures)
         {"mamba_cache_mode": "all"},
         {"page_size_padded": None},
         {"page_size_padded": 16384},
+        {"shapes": ((2048, 6), (8, 128, 128))},
         {"dtypes": (torch.float16, torch.float32)},
     ],
 )
@@ -494,6 +499,60 @@ def test_decode_handoff_reuses_counts_and_keeps_stable_group_slots(
         first_results = (result0, result1)
 
 
+@pytest.mark.parametrize("padding_only", [False, True])
+def test_decode_graph_invalidates_every_captured_group(target, padding_only):
+    first, second = [
+        _make_builder(target, full_graph=True, capture_size=4) for _ in range(2)
+    ]
+    group0, group1 = [
+        _common_metadata([1, 1], slots, num_actual_tokens=4)
+        for slots in ([2, 3], [4, 5])
+    ]
+    captured = first.build_for_cudagraph_capture(group0)
+    reused = second.reuse_metadata(captured, group1)
+    counts = torch.tensor([3, 2], dtype=torch.int32)
+    live = first.build(0, group0, counts)
+    second.reuse_metadata(live, group1)
+    assert captured.non_spec_accepted.tolist() == [3, 2, 0, 0]
+    assert captured.non_spec_commit_slots.tolist() == [2, 3, -1, -1]
+    assert reused.non_spec_commit_slots.tolist() == [4, 5, -1, -1]
+
+    if padding_only:
+        group0 = group1 = _common_metadata([0, 0], [2, 4], num_actual_tokens=4)
+    replay = first.build(0, group0, counts if padding_only else None)
+    for result in (replay, second.reuse_metadata(replay, group1)):
+        assert result.non_spec_accepted is None
+        assert result.non_spec_commit_slots is None
+    # Replay reads the original captured addresses, regardless of returned metadata.
+    assert captured.non_spec_accepted.tolist() == [0] * 4
+    assert captured.non_spec_commit_slots.tolist() == [-1] * 4
+    assert reused.non_spec_commit_slots.tolist() == [-1] * 4
+
+
+@pytest.mark.parametrize("lengths", [[1, 0], [0, 0]])
+def test_graph_excludes_padding_counted_as_decode(target, monkeypatch, lengths):
+    builder = _make_builder(target, full_graph=True, capture_size=4)
+    common = _common_metadata([1, 1], [2, 3], num_actual_tokens=4)
+    captured = builder.build_for_cudagraph_capture(common)
+    # vLLM's max_query_len <= 1 fast path returns num_reqs, including padding.
+    monkeypatch.setattr(
+        target.backend,
+        "split_decodes_and_prefills",
+        lambda m, **kw: (m.num_reqs, 0, m.num_actual_tokens, 0),
+    )
+    builder.build(
+        0,
+        _common_metadata(lengths, [4, 5], num_actual_tokens=4),
+        torch.tensor([3, 2], dtype=torch.int32),
+    )
+    live = sum(lengths)
+    assert captured.non_spec_state_indices_tensor.tolist() == [4] * live + [0] * (
+        4 - live
+    )
+    assert captured.non_spec_commit_slots.tolist() == [4] * live + [-1] * (4 - live)
+    assert captured.non_spec_accepted.tolist() == [3] * live + [0] * (4 - live)
+
+
 @pytest.mark.parametrize("mode", ["none", "align"])
 @pytest.mark.parametrize("compact", [False, True])
 def test_decode_over_capture_capacity_keeps_eager_metadata(target, mode, compact):
@@ -639,3 +698,216 @@ def test_prefill_reuses_batch_data_and_selects_each_groups_history(
                 result0.non_spec_commit_slots.data_ptr()
                 != result1.non_spec_commit_slots.data_ptr()
             )
+
+
+@pytest.mark.parametrize(
+    "lengths,context,drafts,history",
+    [
+        ([3, 2], [7, 8], None, [0, 1]),
+        ([3, 2, 2, 0], [7, 0, 9, 9], None, [0, 2]),
+        ([4, 3, 1, 0], [7, 0, 9, 9], [3, -1, -1, -1], [2]),
+        ([4, 3, 1], [7, 8, 9], [3, -1, -1], [1, 2]),
+    ],
+)
+def test_prefill_counts_match_original_batch_rows(
+    target, lengths, context, drafts, history
+):
+    builder = _make_builder(target)
+    slots = [5, 3, 2, 7][: len(lengths)]
+    common = _common_metadata(lengths, slots, context_lens=context)
+    drafts = None if drafts is None else torch.tensor(drafts, dtype=torch.int32)
+    counts = torch.tensor([3, 0, 2, 0, 4, 0, 1, 0, 9], dtype=torch.int32)[::2]
+    for size in (counts.numel(), history[-1] + 1):
+        result = builder.build(0, common, counts[:size], drafts)
+        assert result.non_spec_accepted.is_contiguous()
+        assert result.non_spec_accepted.tolist() == counts[history].tolist()
+        assert result.non_spec_commit_slots.tolist() == [slots[i] for i in history]
+        if drafts is not None:
+            assert result.num_accepted_tokens.tolist() == [3]
+    with pytest.raises(ValueError, match="at least"):
+        builder.build(0, common, counts[: history[-1]], drafts)
+    with pytest.raises(ValueError, match="1D"):
+        builder.build(0, common, counts[:, None], drafts)
+
+
+def test_prefill_rejects_missing_spec_count_and_incompatible_reuse(target):
+    builder = _make_builder(target)
+    common = _common_metadata([3, 4], [1, 2])
+    counts = torch.tensor([2, 3], dtype=torch.int32)
+    drafts = torch.tensor([-1, 3], dtype=torch.int32)
+    with pytest.raises(ValueError, match="at least 2"):
+        builder.build(0, common, counts[:1], drafts)
+    result = builder.build(0, common, counts, drafts)
+    with pytest.raises(ValueError, match="slots and accepted counts"):
+        builder.reuse_metadata(replace(result, non_spec_accepted=counts), common)
+
+
+@pytest.fixture
+def core(target):
+    """Load the real forward path without importing model or device dependencies."""
+    path = Path(__file__).resolve().parents[2] / "vllm_kunlun/models/qwen3_next.py"
+    tree = ast.parse(path.read_text())
+    layer = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "Qwen3NextGatedDeltaNet"
+    )
+    forward = next(
+        n
+        for n in layer.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_forward_core"
+    )
+    align = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_align_conv_state_for_handoff"
+    )
+    calls = Mock()
+    context = SimpleNamespace(attn_metadata={})
+    env = dict(
+        torch=torch,
+        NULL_BLOCK_ID=0,
+        PAD_SLOT_ID=-1,
+        GDNAttentionMetadata=target.metadata_cls,
+        get_forward_context=lambda: context,
+        kunlun_ops=calls,
+        causal_conv1d_fn=calls.prefill,
+        causal_conv1d_update=calls.update,
+        fused_recurrent_gated_delta_rule=calls.recurrent,
+        chunk_gated_delta_rule=calls.chunk,
+        rearrange=lambda x, pattern: x.unsqueeze(0),
+        ops=SimpleNamespace(fused_gdn_gating=lambda log, a, bias: torch.zeros_like(a)),
+    )
+    exec(
+        compile(ast.Module(body=[align, forward], type_ignores=[]), str(path), "exec"),
+        env,
+    )
+    return SimpleNamespace(calls=calls, metadata=context.attn_metadata, **env)
+
+
+@pytest.mark.parametrize("k", [0, 1, 3, 7])
+def test_conv_handoff_moves_only_valid_pending_windows(core, k):
+    width = k + 1
+    pages = torch.arange(8 * (k + 4) * 128).view(8, k + 4, 128)
+    state = pages[:, :-1]
+    expected = pages.clone()
+    slots = torch.tensor([2, 1, 3, 4, 5, 6, 7, 0, -1, -1, 99], dtype=torch.int32)
+    counts = torch.tensor([width, 2, 1, 2, 2, 2, 0, 2, 2, 2, 2], dtype=torch.int32)
+    pending = torch.tensor(
+        [width, 2, width, width, 0, 1, width + 1, width], dtype=torch.int32
+    )
+
+    def scatter(src, value, dst, value_cache, mapping):
+        # Null, stale, out-of-bounds and already aligned slots must not be written.
+        assert mapping.tolist() == [2, 1] + [-1] * 9
+        dst[mapping[:2].long(), 0] = src[:2]
+
+    core.calls.reshape_and_cache_flash.side_effect = scatter
+    if k:
+        expected[2, :3] = state[2, k : k + 3]
+        expected[1, :3] = state[1, 1:4]
+    core._align_conv_state_for_handoff(state, slots, counts, pending, 3)
+    assert core.calls.reshape_and_cache_flash.call_count == int(k > 0)
+    assert torch.equal(pages, expected)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "compact,history", [(False, False), (True, False), (True, True)]
+)
+def test_commit_precedes_decode_return(target, core, packed, compact, history):
+    builder = _make_builder(target, compact=compact)
+    md = builder.build(
+        0,
+        _common_metadata([1], [1]),
+        torch.tensor([2], dtype=torch.int32) if history else None,
+    )
+    core.metadata["layer"] = md
+    calls = core.calls
+    qkv = Mock(is_cuda=True, dtype=torch.float16)
+    qkv.is_contiguous.return_value = True
+    qkv.size.return_value = 1
+    calls.update.return_value = qkv
+    output = torch.zeros(1, 1, 128)
+    expected = torch.ones_like(output).unsqueeze(0)
+    fast = calls.fused_recurrent_gated_delta_rule_packed_decode
+    fast.supports_state_slot_stride = packed
+    fast.return_value = expected
+    calls.recurrent.return_value = (expected, None)
+    layer = _core_layer(compact)
+    core._forward_core(
+        layer, torch.zeros(1, 384), torch.zeros(1, 1), torch.zeros(1, 1), output
+    )
+    order = [name for name, _, _ in calls.method_calls]
+    assert calls.update.call_args.kwargs["pad_slot_id"] == (0 if compact else -1)
+    assert order == (
+        (
+            ["reshape_and_cache_flash", "update", "gdn_commit_accepted"]
+            if history
+            else ["update"]
+        )
+        + ["fused_recurrent_gated_delta_rule_packed_decode" if packed else "recurrent"]
+    )
+    if history:
+        assert calls.gdn_commit_accepted.call_args.args[0] is md.non_spec_commit_slots
+        assert calls.gdn_commit_accepted.call_args.args[1] is md.non_spec_accepted
+    assert torch.equal(output, expected[0])
+
+
+def _core_layer(compact):
+    state = torch.zeros(4, 2, 128, 128, dtype=torch.float16)[:, :1]
+    cache = [torch.zeros(4, 6, 384), state]
+    if compact:
+        cache.extend([None, None, None, torch.full((4, 1), 4, dtype=torch.int32)])
+    return SimpleNamespace(
+        prefix="layer",
+        kv_cache=cache,
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads=1,
+        tp_size=1,
+        num_spec=3,
+        A_log=torch.zeros(1),
+        dt_bias=torch.zeros(1),
+        conv1d=SimpleNamespace(weight=torch.zeros(384, 1, 4), bias=None),
+        activation="silu",
+        rearrange_mixed_qkv=lambda qkv: (None, None, None),
+    )
+
+
+def test_commit_precedes_reclassified_prefill(target, core):
+    md = _make_builder(target).build(
+        0,
+        _common_metadata([4, 1], [1, 2]),
+        torch.tensor([1, 3], dtype=torch.int32),
+        torch.tensor([3, -1], dtype=torch.int32),
+    )
+    assert md.num_prefills == 1 and md.num_decodes == 0
+    core.metadata["layer"] = md
+    calls = core.calls
+    calls.fused_gdn_commit_chunk_verify.return_value = torch.ones(4, 1, 128)
+    calls.chunk.return_value = (
+        torch.full((1, 1, 1, 128), 2.0),
+        torch.ones(1, 1, 128, 128),
+    )
+    out = torch.zeros(5, 1, 128)
+    core._forward_core(
+        _core_layer(True),
+        torch.zeros(5, 384),
+        torch.zeros(5, 1),
+        torch.zeros(5, 1),
+        out,
+    )
+    assert [name for name, _, _ in calls.method_calls] == [
+        "update",
+        "reshape_and_cache_flash",
+        "prefill",
+        "gdn_commit_accepted",
+        "fused_gdn_commit_chunk_verify",
+        "chunk",
+        "reshape_and_cache_flash",
+        "gdn_clear_pending",
+    ]
+    assert calls.gdn_commit_accepted.call_args.args[0].tolist() == [2]
+    assert calls.gdn_commit_accepted.call_args.args[1].tolist() == [3]
+    assert out[:, 0, 0].tolist() == [1, 1, 1, 1, 2]
