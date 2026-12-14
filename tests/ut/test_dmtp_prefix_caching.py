@@ -74,7 +74,7 @@ def scheduler_module(module_factory):
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_scheduler_protects_dmtp_kv_and_restores_config(scheduler_module, asynchronous):
     spec = SpecConfig()
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     cls = (
         scheduler_module.AsyncScheduler if asynchronous else scheduler_module.Scheduler
     )
@@ -91,7 +91,7 @@ def test_scheduler_protects_dmtp_kv_and_restores_config(scheduler_module, asynch
     [(SpecConfig("DFlash2DraftModel"), True), (SpecConfig(), False), (None, True)],
 )
 def test_other_scheduler_configs_keep_their_behavior(scheduler_module, spec, prefix):
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     scheduler = scheduler_module.Scheduler(scheduler_config(spec, prefix))
     assert scheduler.use_eagle is False
     assert scheduler.kv_cache_manager.use_eagle is False
@@ -108,7 +108,7 @@ def test_scheduler_preserves_upstream_eagle_true(scheduler_module, monkeypatch):
         self.num_spec_tokens, self.num_lookahead_tokens = 7, 8
 
     scheduler_module.Scheduler.__init__ = initialize
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     scheduler = scheduler_module.Scheduler(scheduler_config(spec))
     assert scheduler.use_eagle is True
     assert spec.use_eagle() is True
@@ -126,7 +126,7 @@ def test_scheduler_restores_config_when_init_raises(
 
     if existing_override:
         spec.use_eagle = previous
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     with pytest.raises(RuntimeError, match="initialization failed"):
         scheduler_module.Scheduler(scheduler_config(spec), fail=True)
     assert spec.use_eagle() is False
@@ -136,18 +136,18 @@ def test_scheduler_restores_config_when_init_raises(
 
 
 def test_scheduler_hook_is_idempotent_and_registered(scheduler_module, module_factory):
-    assert compat_patches._dmtp_scheduler_applied(module_factory())
-    compat_patches._apply_dmtp_scheduler_patch(module_factory())
-    assert not compat_patches._dmtp_scheduler_applied(scheduler_module)
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    assert compat_patches._scheduler_prefix_cache_applied(module_factory())
+    compat_patches._apply_scheduler_prefix_cache_patch(module_factory())
+    assert not compat_patches._scheduler_prefix_cache_applied(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     original = scheduler_module.Scheduler.__init__
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     assert scheduler_module.Scheduler.__init__ is original
-    assert compat_patches._dmtp_scheduler_applied(scheduler_module)
+    assert compat_patches._scheduler_prefix_cache_applied(scheduler_module)
     assert (
         "vllm.v1.core.sched.scheduler",
-        compat_patches._dmtp_scheduler_applied,
-        compat_patches._apply_dmtp_scheduler_patch,
+        compat_patches._scheduler_prefix_cache_applied,
+        compat_patches._apply_scheduler_prefix_cache_patch,
     ) in compat_patches.DEFAULT_HOOKS
 
 
@@ -164,7 +164,7 @@ def test_only_native_kv_group_gets_successor_boundary_protection(
         ]
     ]
     kv_config = SimpleNamespace(kv_cache_groups=groups)
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     config = scheduler_config(SpecConfig())
     if keyword:
         scheduler = scheduler_module.Scheduler(config, kv_cache_config=kv_config)
@@ -175,7 +175,7 @@ def test_only_native_kv_group_gets_successor_boundary_protection(
 
 
 def test_missing_native_kv_group_is_rejected(scheduler_module):
-    compat_patches._apply_dmtp_scheduler_patch(scheduler_module)
+    compat_patches._apply_scheduler_prefix_cache_patch(scheduler_module)
     config = scheduler_config(SpecConfig())
     kv_config = SimpleNamespace(
         kv_cache_groups=[

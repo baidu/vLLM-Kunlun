@@ -36,7 +36,7 @@ import logging
 import sys
 from types import ModuleType
 
-# --- vllm.v1.core.sched.scheduler: protect DMTP prefix boundaries --------
+# --- vllm.v1.core.sched.scheduler: protect MTP and DMTP prefixes ---------
 
 
 def _is_dmtp_speculative_config(spec) -> bool:
@@ -46,46 +46,72 @@ def _is_dmtp_speculative_config(spec) -> bool:
     )
 
 
-def _dmtp_scheduler_applied(module: ModuleType) -> bool:
+def _mark_mtp_eagle_groups(kv_config) -> None:
+    """Keep Mamba snapshots within the prefix returned by attention."""
+    if not getattr(kv_config, "has_mamba_layers", False):
+        return
+
+    groups = kv_config.kv_cache_groups
+    if not hasattr(groups[0], "is_eagle_group") or any(
+        group.is_eagle_group for group in groups
+    ):
+        return
+
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    # Without explicit tags, vLLM gives every group one extra lookup block.
+    # Attention drops that block, but Mamba would return the longer prefix.
+    for group in groups:
+        group.is_eagle_group = not isinstance(group.kv_cache_spec, MambaSpec)
+
+
+def _mark_dmtp_eagle_groups(kv_config) -> None:
+    """Only the native MTP layers in DMTP depend on the successor token."""
+    groups = getattr(kv_config, "kv_cache_groups", ())
+    if not groups or not hasattr(groups[0], "is_eagle_group"):
+        return
+
+    native_group_mask = [
+        any(name.startswith("dmtp_native.") for name in group.layer_names)
+        for group in groups
+    ]
+    if not any(native_group_mask):
+        raise ValueError("DMTP prefix caching requires its native MTP KV group")
+    for group, is_native in zip(groups, native_group_mask):
+        group.is_eagle_group = is_native
+
+
+def _scheduler_prefix_cache_applied(module: ModuleType) -> bool:
     cls = getattr(module, "Scheduler", None)
-    return cls is None or getattr(cls.__init__, "_kunlun_dmtp_patched", False)
+    return cls is None or getattr(cls.__init__, "_kunlun_prefix_cache_patched", False)
 
 
-def _apply_dmtp_scheduler_patch(module: ModuleType) -> None:
-    if _dmtp_scheduler_applied(module):
+def _apply_scheduler_prefix_cache_patch(module: ModuleType) -> None:
+    """Set up prefix caching for native MTP and DMTP before scheduler init."""
+    if _scheduler_prefix_cache_applied(module):
         return
     original = module.Scheduler.__init__
 
     @functools.wraps(original)
-    def _kunlun_dmtp_init(self, vllm_config, *args, **kwargs):
+    def _kunlun_scheduler_init(self, vllm_config, *args, **kwargs):
         spec = vllm_config.speculative_config
-        if not (
-            _is_dmtp_speculative_config(spec)
-            and vllm_config.cache_config.enable_prefix_caching
-        ):
+        if spec is None or not vllm_config.cache_config.enable_prefix_caching:
             return original(self, vllm_config, *args, **kwargs)
 
         kv_config = kwargs.get("kv_cache_config", args[0] if args else None)
-        groups = getattr(kv_config, "kv_cache_groups", ())
-        if groups and hasattr(groups[0], "is_eagle_group"):
-            native_groups = [
-                group
-                for group in groups
-                if any(name.startswith("dmtp_native.") for name in group.layer_names)
-            ]
-            if not native_groups:
-                raise ValueError("DMTP prefix caching requires its native MTP KV group")
-            # An unannotated config makes vLLM flag every group, including
-            # Mamba. Mamba does not pop an EAGLE block, so its lookahead can
-            # grow the hit beyond the full-attention blocks actually returned.
-            # Only native MTP KV depends on the successor token at the fork.
-            for group in groups:
-                group.is_eagle_group = any(group is native for native in native_groups)
+        if getattr(spec, "method", None) == "mtp":
+            _mark_mtp_eagle_groups(kv_config)
+        elif _is_dmtp_speculative_config(spec):
+            _mark_dmtp_eagle_groups(kv_config)
+            return _init_dmtp_scheduler(self, vllm_config, *args, **kwargs)
 
-        # Native MTP KV at p depends on E(token[p+1]). Recompute the last
-        # matching block and move the Mamba snapshot boundary with it.
-        # Only this config instance during Scheduler.__init__ sees EAGLE;
-        # DFlash still supplies K+1 lookahead slots, and workers keep DFlash.
+        return original(self, vllm_config, *args, **kwargs)
+
+    def _init_dmtp_scheduler(self, vllm_config, *args, **kwargs):
+        spec = vllm_config.speculative_config
+        # DMTP's native MTP layer needs the next token to compute its KV.
+        # Enable EAGLE only during scheduler init to recompute the last block.
+        # DFlash still supplies K+1 lookahead slots and runs on the workers.
         had_override = "use_eagle" in vars(spec)
         previous = vars(spec).get("use_eagle")
         try:
@@ -107,8 +133,8 @@ def _apply_dmtp_scheduler_patch(module: ModuleType) -> None:
             self.num_lookahead_tokens,
         )
 
-    _kunlun_dmtp_init._kunlun_dmtp_patched = True
-    module.Scheduler.__init__ = _kunlun_dmtp_init
+    _kunlun_scheduler_init._kunlun_prefix_cache_patched = True
+    module.Scheduler.__init__ = _kunlun_scheduler_init
 
 
 # --- vllm.config.vllm: lift the Model Runner V2 Triton veto ---------------
@@ -777,8 +803,8 @@ DEFAULT_HOOKS = (
     ("vllm.config.vllm", _mrv2_gate_applied, _apply_mrv2_gate),
     (
         "vllm.v1.core.sched.scheduler",
-        _dmtp_scheduler_applied,
-        _apply_dmtp_scheduler_patch,
+        _scheduler_prefix_cache_applied,
+        _apply_scheduler_prefix_cache_patch,
     ),
     ("vllm.v1.worker.gpu.attn_utils", _bind_kv_cache_applied, _apply_bind_kv_cache),
     (
