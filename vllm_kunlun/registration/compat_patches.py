@@ -36,7 +36,7 @@ import logging
 import sys
 from types import ModuleType
 
-# --- vllm.v1.core.sched.scheduler: protect DMTP prefix boundaries --------
+# --- vllm.v1.core.sched.scheduler: protect MTP and DMTP prefixes ---------
 
 
 def _is_dmtp_speculative_config(spec) -> bool:
@@ -44,6 +44,25 @@ def _is_dmtp_speculative_config(spec) -> bool:
     return getattr(spec, "method", None) == "dflash" and (
         "DFlash2T1ResidualDraftModel" in (getattr(draft, "architectures", None) or [])
     )
+
+
+def _mark_mtp_eagle_groups(kv_config) -> None:
+    """Keep Mamba snapshots within the prefix returned by attention."""
+    if not getattr(kv_config, "has_mamba_layers", False):
+        return
+
+    groups = kv_config.kv_cache_groups
+    if not hasattr(groups[0], "is_eagle_group") or any(
+        group.is_eagle_group for group in groups
+    ):
+        return
+
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    # Without explicit tags, vLLM gives every group one extra lookup block.
+    # Attention drops that block, but Mamba would return the longer prefix.
+    for group in groups:
+        group.is_eagle_group = not isinstance(group.kv_cache_spec, MambaSpec)
 
 
 def _dmtp_scheduler_applied(module: ModuleType) -> bool:
@@ -59,13 +78,18 @@ def _apply_dmtp_scheduler_patch(module: ModuleType) -> None:
     @functools.wraps(original)
     def _kunlun_dmtp_init(self, vllm_config, *args, **kwargs):
         spec = vllm_config.speculative_config
+        is_mtp = getattr(spec, "method", None) == "mtp"
         if not (
-            _is_dmtp_speculative_config(spec)
+            (is_mtp or _is_dmtp_speculative_config(spec))
             and vllm_config.cache_config.enable_prefix_caching
         ):
             return original(self, vllm_config, *args, **kwargs)
 
         kv_config = kwargs.get("kv_cache_config", args[0] if args else None)
+        if is_mtp:
+            _mark_mtp_eagle_groups(kv_config)
+            return original(self, vllm_config, *args, **kwargs)
+
         groups = getattr(kv_config, "kv_cache_groups", ())
         if groups and hasattr(groups[0], "is_eagle_group"):
             native_groups = [
