@@ -387,11 +387,16 @@ class DMTPSpeculator(DFlash2Speculator):
         )
         self._block_mask_enabled = False
         if self.model.model.block_window is not None:
-            from .dflash2.cudagraph import missing_prefill_attention_kwargs
+            from .dflash2.cudagraph import (
+                BLOCK_WINDOW_PREFILL_KWARGS,
+                missing_prefill_attention_kwargs,
+            )
 
+            # dmtp_window_metadata sets static LoD bounds even in eager mode,
+            # where graph capture validation may never run.
             try:
                 self._block_mask_enabled = not missing_prefill_attention_kwargs(
-                    ("mask",)
+                    BLOCK_WINDOW_PREFILL_KWARGS
                 )
             except (TypeError, ValueError):
                 self._block_mask_enabled = False

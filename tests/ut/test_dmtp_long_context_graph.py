@@ -3,6 +3,7 @@
 
 import importlib.util
 import logging
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ import torch
 
 
 @pytest.fixture
-def graph_capture(stub_module_tree):
+def graph_capture(stub_module_tree, monkeypatch):
     class KunlunAttentionBackend:
         pass
 
@@ -35,8 +36,10 @@ def graph_capture(stub_module_tree):
         Path(__file__).resolve().parents[2]
         / "vllm_kunlun/v1/worker/gpu/spec_decode/dflash2/cudagraph.py"
     )
-    loader = importlib.util.spec_from_file_location("_dflash_graph_under_test", path)
+    name = "vllm_kunlun.v1.worker.gpu.spec_decode.dflash2.cudagraph"
+    loader = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(loader)
+    monkeypatch.setitem(sys.modules, name, module)
     loader.loader.exec_module(module)
 
     def setup(window, prefill_attention):
@@ -69,6 +72,41 @@ def graph_capture(stub_module_tree):
         return manager
 
     return setup
+
+
+@pytest.mark.parametrize(
+    "prefill,missing",
+    [
+        pytest.param(lambda *, mask: None, "max_query_len", id="mask-only"),
+        (lambda *, mask, max_query_len: None, "max_context_len"),
+        (lambda *, mask, max_context_len: None, "max_query_len"),
+        (lambda *, max_query_len, max_context_len: None, "mask"),
+        (lambda *, mask, max_query_len, max_context_len: None, None),
+    ],
+)
+def test_block_window_prefill_requirements_in_eager_and_capture(
+    dmtp, context_window, graph_capture, monkeypatch, prefill, missing
+):
+    manager = graph_capture(4096, prefill)
+    if missing:
+        with pytest.raises(RuntimeError, match=missing):
+            manager.validate_capture()
+    else:
+        assert manager.validate_capture()
+
+    # Eager setup skips graph validation. Exercise DMTP's own capability check.
+    monkeypatch.setattr(
+        dmtp.DFlash2Speculator, "set_attn", lambda *_: None, raising=False
+    )
+    monkeypatch.setattr(dmtp, "init_attn_backend", lambda *a, **kw: ([], None, None))
+    spec, batch = context_window([5000], [10], device_lengths=[5000])
+    spec.native_name, spec.draft_attn_layer_names = "native", {"native", "draft"}
+    spec.vllm_config = None
+    spec.model.model.block_window = spec.window
+    spec.set_attn(None, None, spec.block_tables)
+    assert spec._block_mask_enabled is (missing is None)
+    spec._stage_context_window(batch, torch.tensor([0]))
+    assert spec.separate_query is (missing is not None)
 
 
 def test_capture_requires_mask_only_for_block_window(graph_capture):

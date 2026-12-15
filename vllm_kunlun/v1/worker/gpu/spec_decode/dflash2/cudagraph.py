@@ -14,6 +14,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
 
+STATIC_LOD_KWARGS = ("max_query_len", "max_context_len")
+BLOCK_WINDOW_PREFILL_KWARGS = STATIC_LOD_KWARGS + ("mask",)
+
 
 def missing_prefill_attention_kwargs(required):
     op = getattr(kunlun_ops, "prefill_attention", None)
@@ -126,14 +129,14 @@ class DFlash2CudaGraphManager(CudaGraphManager):
                     f"query_quant_or_dynamic_kv_scales: {layer.layer_name}"
                 )
                 return False
-        required = ("max_query_len", "max_context_len")
+        required = STATIC_LOD_KWARGS
         window = getattr(spec.model.model, "block_window", None)
         if window is not None:
             if type(window) is not int or window <= 0:
                 raise RuntimeError(
                     f"Expected a positive integer block window, got {window}"
                 )
-            required += ("mask",)
+            required = BLOCK_WINDOW_PREFILL_KWARGS
         location = getattr(kunlun_ops, "__file__", "<unknown>")
         try:
             missing = missing_prefill_attention_kwargs(required)
