@@ -36,6 +36,8 @@ import logging
 import sys
 from types import ModuleType
 
+from vllm_kunlun.v1.attention.gdn_layout import GDN_COMPACT_STATE_COUNT
+
 # --- vllm.v1.core.sched.scheduler: protect DMTP prefix boundaries --------
 
 
@@ -784,7 +786,10 @@ def _apply_mamba_margin(module: ModuleType) -> None:
         self, request_id, num_computed_tokens, num_prompt_tokens=None
     ):
         spec = self.kv_cache_spec
-        if self.num_speculative_blocks == 0 and len(spec.shapes) == 6:
+        if (
+            self.num_speculative_blocks == 0
+            and len(spec.shapes) == GDN_COMPACT_STATE_COUNT
+        ):
             # Compact pages remove the K physical lookahead blocks. The async
             # scheduler still advances its optimistic token count by K.
             k = spec.shapes[2][1] - 1

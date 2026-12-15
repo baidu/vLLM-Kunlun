@@ -23,6 +23,8 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
+from vllm_kunlun.v1.attention.gdn_layout import GDN_COMPACT_STATE_COUNT
+
 logger = init_logger(__name__)
 
 
@@ -65,6 +67,9 @@ def get_gdn_sdnn_cache_spec(
         or getattr(speculative, "tree_choices", None)
         or getattr(speculative, "use_tree_attention", False)
         or getattr(backend, "name", backend) == "TREE_ATTN"
+        # With no drafts, use ordinary decode. The XPU3 SDNN verifier limits
+        # each chunk to 8 tokens (kGdnMaxWidth). The current token takes one
+        # slot, leaving at most 7 for the drafts counted by num_spec.
         or not 1 <= num_spec <= 7
         or config.model_config.dtype != torch.float16
         or spec.dtypes[1] != torch.float16
@@ -242,7 +247,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         else:
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
-        self.compact_gdn = len(kv_cache_spec.shapes) == 6
+        self.compact_gdn = len(kv_cache_spec.shapes) == GDN_COMPACT_STATE_COUNT
         self._prefill_zeros: dict[torch.cuda.Stream | None, torch.Tensor] = {}
         self.state_columns = 1 if self.compact_gdn else self.num_spec + 1
         self._init_reorder_batch_threshold(1, self.use_spec_decode)

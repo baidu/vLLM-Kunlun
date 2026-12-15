@@ -105,6 +105,7 @@ from vllm_kunlun.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     get_gdn_sdnn_cache_spec,
 )
+from vllm_kunlun.v1.attention.gdn_layout import GDN_COMPACT_STATE_COUNT
 
 logger = init_logger(__name__)
 
@@ -636,7 +637,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         self_kv_cache = self.kv_cache
         conv_state = self_kv_cache[0]
         ssm_state = self_kv_cache[1]
-        compact = len(self_kv_cache) == 6
+        compact = len(self_kv_cache) == GDN_COMPACT_STATE_COUNT
         if compact:
             keys, values, decay, pending_rows = self_kv_cache[2:]
             pending = pending_rows.squeeze(-1)

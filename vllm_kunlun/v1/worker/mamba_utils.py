@@ -14,6 +14,8 @@ import numpy as np
 import torch
 import vllm.v1.worker.mamba_utils as _up
 
+from vllm_kunlun.v1.attention.gdn_layout import GDN_COMPACT_STATE_COUNT
+
 logger = logging.getLogger("vllm_kunlun")
 
 
@@ -65,9 +67,10 @@ def _conv_only_context(self, kv_cache_config, forward_context, block_tables):
     for group_idx, gid in enumerate(self.mamba_group_ids):
         for name in kv_cache_config.kv_cache_groups[gid].layer_names:
             cache = forward_context[name].kv_cache
-            if len(cache) != 6:
+            if len(cache) != GDN_COMPACT_STATE_COUNT:
                 raise ValueError(
-                    f"Expected 6 compact GDN cache tensors for {name}, got {len(cache)}"
+                    f"Expected {GDN_COMPACT_STATE_COUNT} compact GDN cache tensors "
+                    f"for {name}, got {len(cache)}"
                 )
             conv, state, keys, values, decay, pending = cache
             buffers = (state, keys, values, decay, pending)
@@ -121,7 +124,9 @@ def _initialize_from_forward_context(original):
             for gid in self.mamba_group_ids
         )
         compact = [
-            len(spec.shapes) == 6 and spec.num_speculative_blocks == 0 for spec in specs
+            len(spec.shapes) == GDN_COMPACT_STATE_COUNT
+            and spec.num_speculative_blocks == 0
+            for spec in specs
         ]
         if any(compact):
             if not all(compact):

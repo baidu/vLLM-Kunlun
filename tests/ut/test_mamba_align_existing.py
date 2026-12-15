@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_kunlun.v1.attention.gdn_layout import GDN_COMPACT_STATE_COUNT
+
 
 @pytest.fixture
 def mamba(load_kunlun_override, stub_module_tree, native_ops):
@@ -64,7 +66,9 @@ def test_compact_layers_keep_conv_and_recurrent_state_in_order(
     groups = [
         SimpleNamespace(
             layer_names=[name],
-            kv_cache_spec=SimpleNamespace(shapes=((),) * 6, num_speculative_blocks=0),
+            kv_cache_spec=SimpleNamespace(
+                shapes=((),) * GDN_COMPACT_STATE_COUNT, num_speculative_blocks=0
+            ),
         )
         for name in ("a", "b")
     ]
@@ -93,7 +97,7 @@ def test_compact_layers_keep_conv_and_recurrent_state_in_order(
     for name in forward:
         assert len(conv[name].kv_cache) == 1
         assert conv[name].kv_cache[0] is forward[name].kv_cache[0]
-        assert len(forward[name].kv_cache) == 6
+        assert len(forward[name].kv_cache) == GDN_COMPACT_STATE_COUNT
     pointers = context._kunlun_gdn_layers
     assert pointers.shape == (2, 15)
     for group, name in enumerate(("b", "a")):
@@ -146,7 +150,7 @@ def test_align_rejects_mixed_mamba_layouts_in_both_orders(mamba, order):
         SimpleNamespace(
             kv_cache_spec=SimpleNamespace(shapes=((),) * size, num_speculative_blocks=0)
         )
-        for size in (2, 6)
+        for size in (2, GDN_COMPACT_STATE_COUNT)
     ]
     with pytest.raises(ValueError, match="mixed compact and non-compact"):
         context.initialize_from_forward_context(
@@ -160,10 +164,15 @@ def test_align_checks_compact_layer_cache_before_unpacking(mamba, stub_module):
     context = make_context(mamba)
     context.is_initialized = False
     group = SimpleNamespace(
-        kv_cache_spec=SimpleNamespace(shapes=((),) * 6, num_speculative_blocks=0),
+        kv_cache_spec=SimpleNamespace(
+            shapes=((),) * GDN_COMPACT_STATE_COUNT, num_speculative_blocks=0
+        ),
         layer_names=["gdn"],
     )
-    with pytest.raises(ValueError, match="6 compact GDN cache tensors for gdn, got 2"):
+    with pytest.raises(
+        ValueError,
+        match=f"{GDN_COMPACT_STATE_COUNT} compact GDN cache tensors for gdn, got 2",
+    ):
         context.initialize_from_forward_context(
             SimpleNamespace(kv_cache_groups=[group]),
             {"gdn": SimpleNamespace(kv_cache=(None, None))},

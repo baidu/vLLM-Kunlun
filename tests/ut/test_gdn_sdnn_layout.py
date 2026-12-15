@@ -11,6 +11,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_kunlun.v1.attention.gdn_layout import GDN_COMPACT_STATE_COUNT
+
 
 @dataclass(frozen=True)
 class MambaSpec:
@@ -138,6 +140,7 @@ def test_supported_targets(target, method, architecture, k, mode):
     result = target.select(replace(target.spec, mamba_cache_mode=mode))
 
     assert result.num_speculative_blocks == 0
+    assert len(result.shapes) == GDN_COMPACT_STATE_COUNT
     assert result.shapes[2:] == (
         (4, k + 1, 128),
         (8, k + 1, 128),
@@ -768,6 +771,7 @@ def core(target):
         torch=torch,
         NULL_BLOCK_ID=0,
         PAD_SLOT_ID=-1,
+        GDN_COMPACT_STATE_COUNT=GDN_COMPACT_STATE_COUNT,
         GDNAttentionMetadata=target.metadata_cls,
         get_forward_context=lambda: context,
         kunlun_ops=calls,

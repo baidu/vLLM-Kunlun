@@ -10,14 +10,15 @@ import sys
 import pytest
 
 from vllm_kunlun.registration import compat_patches
+from vllm_kunlun.v1.attention.gdn_layout import GDN_COMPACT_STATE_COUNT
 
 
 @pytest.mark.parametrize(
     "states, physical, optimistic, expected",
     [
-        (6, 0, 518, 511),
-        (6, 0, 1, 0),
-        (6, 0, 520, 513),
+        (GDN_COMPACT_STATE_COUNT, 0, 518, 511),
+        (GDN_COMPACT_STATE_COUNT, 0, 1, 0),
+        (GDN_COMPACT_STATE_COUNT, 0, 520, 513),
         (2, 7, 518, 518),
         (2, 0, 518, 518),
     ],
