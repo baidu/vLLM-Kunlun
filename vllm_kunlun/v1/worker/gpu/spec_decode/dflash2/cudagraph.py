@@ -14,6 +14,22 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
 
+STATIC_LOD_KWARGS = ("max_query_len", "max_context_len")
+BLOCK_WINDOW_PREFILL_KWARGS = STATIC_LOD_KWARGS + ("mask",)
+
+
+def missing_prefill_attention_kwargs(required):
+    op = getattr(kunlun_ops, "prefill_attention", None)
+    # A CustomOpDef has a generic __call__, so inspect its original function.
+    parameters = inspect.signature(getattr(op, "_init_fn", op)).parameters
+    return [
+        name
+        for name in required
+        if name not in parameters
+        or parameters[name].kind
+        not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ]
+
 
 class DFlash2CudaGraphManager(CudaGraphManager):
     """Capture context KV, query forward and greedy selection together.
@@ -98,7 +114,8 @@ class DFlash2CudaGraphManager(CudaGraphManager):
             )
             if support.value < AttentionCGSupport.UNIFORM_BATCH.value:
                 self._disable_capture(
-                    f"draft_attention_not_full: {group.backend.__name__} ({support.name})"
+                    f"draft_attention_not_full: {group.backend.__name__} "
+                    f"({support.name})"
                 )
                 return False
             if not issubclass(group.backend, KunlunAttentionBackend):
@@ -112,33 +129,29 @@ class DFlash2CudaGraphManager(CudaGraphManager):
                     f"query_quant_or_dynamic_kv_scales: {layer.layer_name}"
                 )
                 return False
-        op = getattr(kunlun_ops, "prefill_attention", None)
-        # torch.library.custom_op returns a CustomOpDef with a generic __call__;
-        # inspect its original Python function, including functools.wraps chains.
-        fn = getattr(op, "_init_fn", op)
+        required = STATIC_LOD_KWARGS
+        window = getattr(spec.model.model, "block_window", None)
+        if window is not None:
+            if type(window) is not int or window <= 0:
+                raise RuntimeError(
+                    f"Expected a positive integer block window, got {window}"
+                )
+            required = BLOCK_WINDOW_PREFILL_KWARGS
         location = getattr(kunlun_ops, "__file__", "<unknown>")
         try:
-            parameters = inspect.signature(fn).parameters
+            missing = missing_prefill_attention_kwargs(required)
         except (TypeError, ValueError) as exc:
             raise RuntimeError(
-                f"Cannot verify DFlash2 graph prefill_attention signature; kunlun_ops={location}"
+                "Cannot verify DFlash2 graph prefill_attention signature. "
+                f"kunlun_ops={location}"
             ) from exc
-        required = ("max_query_len", "max_context_len")
-        missing = [
-            name
-            for name in required
-            if name not in parameters
-            or parameters[name].kind
-            not in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-        ]
         if missing:
             raise RuntimeError(
-                f"DFlash2 FULL graph requires prefill_attention keyword arguments {missing}; "
-                f"kunlun_ops={location}. Install matching Python and native operator binaries."
+                "DFlash2 FULL graph requires prefill_attention keyword arguments "
+                f"{missing}. kunlun_ops={location}. Install matching Python "
+                "and native operator binaries."
             )
+        self._block_window = window
         return True
 
     def dispatch(self, num_reqs, num_tokens, uniform_token_count, num_active_loras=0):
@@ -158,7 +171,8 @@ class DFlash2CudaGraphManager(CudaGraphManager):
             if key not in self._reported_fallbacks:
                 self._reported_fallbacks.add(key)
                 logger.info(
-                    "DFlash2 proposal graph fallback: reason=%s requests=%d query_tokens=%d",
+                    "DFlash2 proposal graph fallback: reason=%s requests=%d "
+                    "query_tokens=%d",
                     reason,
                     num_reqs,
                     num_tokens,
@@ -169,7 +183,8 @@ class DFlash2CudaGraphManager(CudaGraphManager):
         super().run_fullgraph(desc)
         if not self._replay_logged:
             logger.info(
-                "DFlash2 proposal FULL graph replay activated: padded_requests=%d query_tokens=%d",
+                "DFlash2 proposal FULL graph replay activated: "
+                "padded_requests=%d query_tokens=%d",
                 desc.num_reqs,
                 desc.num_tokens,
             )
@@ -249,8 +264,10 @@ class DFlash2CudaGraphManager(CudaGraphManager):
             create_forward, "Capturing DFlash2 proposals"
         )
         logger.info(
-            "Captured %d DFlash2 proposal FULL graphs; request_sizes=%s aux_context_in_graph=%s",
+            "Captured %d DFlash2 proposal FULL graphs; request_sizes=%s "
+            "aux_context_in_graph=%s block_window=%s",
             len(self.graphs),
             sorted(desc.num_reqs for desc in self.graphs),
             spec._aux_staging is not None,
+            self._block_window,
         )

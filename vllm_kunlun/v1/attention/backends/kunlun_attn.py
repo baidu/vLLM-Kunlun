@@ -189,6 +189,8 @@ class KunlunMetadata(AttentionMetadata, PagedAttentionMetadata):
 
     # Max number of key/value length in the batch, especially for prefix cache
     max_kv_len: Optional[int] = None
+    # A noncausal proposal block can share one history boundary across rows.
+    block_window_mask: Optional[torch.Tensor] = None
 
     # Max number of query tokens among request in the batch.
     max_decode_query_len: Optional[int] = None
@@ -909,9 +911,18 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
             if self.sliding_window is not None:
                 swa_left, swa_right = self.sliding_window, 0
             if not prefill_meta.causal:
-                max_kv_len = int(torch.diff(prefill_meta.kv_lod_cpu).max())
+                max_kv_len = (
+                    prefill_meta.max_kv_len
+                    if prefill_meta.use_static_lod_bounds
+                    else int(torch.diff(prefill_meta.kv_lod_cpu).max())
+                )
                 page_size = key_cache.shape[2]
                 num_pages = max(1, (max_kv_len + page_size - 1) // page_size)
+                if num_pages > tmp_block_tables.shape[1]:
+                    raise ValueError(
+                        f"Paged prefill needs {num_pages} KV pages per request, "
+                        f"but the block table has {tmp_block_tables.shape[1]} columns"
+                    )
                 # XFA infers page bounds from width and requires dense rows.
                 tmp_block_tables = tmp_block_tables[:, :num_pages].contiguous()
                 swa_right = swa_left
@@ -940,9 +951,14 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
                     context_kvlen_lod_xpu=prefill_meta.kv_lod_xpu,
                     alibi_slopes=self.alibi_slopes,
                     softmax_lse=None,
-                    swa_left=swa_left,
-                    swa_right=swa_right,
                     sink=self._get_sinks_fp32(),
+                    # A block mask replaces per-query SWA. Leave both native
+                    # window arguments at their disabled defaults in this case.
+                    **(
+                        dict(mask=prefill_meta.block_window_mask)
+                        if prefill_meta.block_window_mask is not None
+                        else dict(swa_left=swa_left, swa_right=swa_right)
+                    ),
                     **(
                         dict(
                             max_query_len=prefill_meta.max_query_len,

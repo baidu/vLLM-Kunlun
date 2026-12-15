@@ -3,6 +3,7 @@
 """MTP-first DMTP proposals with a fixed draft block for the Kunlun V2 runner."""
 
 import json
+from copy import copy
 from pathlib import Path
 
 import kunlun_ops
@@ -24,6 +25,61 @@ from vllm.v1.worker.gpu.cudagraph_utils import AttentionState, CudaGraphManager
 from .dflash2.speculator import DFlash2Speculator
 
 logger = init_logger(__name__)
+
+
+def validate_dmtp_page_size(attn, page_size):
+    """Check the logical table width separately from physical block strides."""
+    key = attn.kv_cache[0]
+    if key.shape[2] != page_size:
+        raise ValueError(
+            f"DMTP KV page size {key.shape[2]} differs from kernel block size "
+            f"{page_size} for {attn.layer_name}"
+        )
+    # Hybrid caches can interleave K and V (scale 2). KunlunAttentionImpl
+    # scales the gathered block IDs once, without changing column indices.
+    scale = attn.impl._get_block_table_scale(key)
+    if scale < 1 or key.stride(0) != scale * key.shape[1:].numel():
+        raise ValueError(f"Invalid DMTP KV block stride for {attn.layer_name}")
+
+
+def dmtp_window_metadata(md, page_size, window, width, max_model_len, dtype):
+    """Restrict a paged draft block to [A - window, A + width) on device."""
+    # XFA's native SWA moves the left edge for each query, dropping up to
+    # seven historical keys. The checkpoint uses one anchor for all queries.
+    # Skip whole pages, then mask just the excess prefix of the first page.
+    table = md.block_tables
+    if table.shape[1] * page_size < max_model_len:
+        raise ValueError("DMTP block table cannot cover max_model_len")
+    bound = min(max_model_len, window + width + page_size - 1)
+    columns = (bound + page_size - 1) // page_size
+    bound = min(max_model_len, columns * page_size)
+    lod = md.kv_lod_xpu
+    lengths = lod[1:] - lod[:-1]
+    start = (lengths - width - window).clamp_min(0)
+    first = start // page_size
+    local = lengths - first * page_size
+    col = torch.arange(columns, device=lod.device, dtype=torch.int32)
+    indices = first[:, None] + col
+    valid = col * page_size < local[:, None]
+    indices = torch.where(valid, indices, 0)
+    result = copy(md)
+    result.block_tables = torch.where(valid, table.gather(1, indices.long()), 0)
+    result.kv_lod_xpu = torch.zeros_like(lod)
+    torch.cumsum(local, dim=0, out=result.kv_lod_xpu[1:])
+    result.kv_lod_cpu = (
+        torch.arange(lod.numel(), dtype=torch.int32, device="cpu") * bound
+    )
+    result.use_static_lod_bounds = True
+    result.max_query_len = width
+    result.max_kv_len = bound
+    pos = torch.arange(bound, device=lod.device, dtype=torch.int32)
+    masked = pos < (start - first * page_size)[:, None]
+    mask_dtype = torch.float16 if dtype == torch.float16 else torch.float32
+    bias = masked.to(mask_dtype) * -10000.0
+    result.block_window_mask = (
+        bias[:, None, None, :].expand(-1, 1, width, -1).contiguous()
+    )
+    return result
 
 
 def native_weights(folder):
@@ -280,6 +336,8 @@ class DMTPSpeculator(DFlash2Speculator):
             self.previous_support = torch.zeros_like(self.support_ids)
         self.window = self.draft_model_config.hf_config.dflash_config["swa_window_size"]
         self.separate_query = False
+        self._block_mask_enabled = False
+        self._separate_query_logged = set()
         self.query_offsets = torch.arange(self.num_query_per_req, device=device)
         self.steps = self.query_offsets[:steps]
         self.batch_rows = torch.arange(n, device=device)
@@ -327,6 +385,30 @@ class DMTPSpeculator(DFlash2Speculator):
             self.device,
             active_layer_names={self.native_name},
         )
+        self._block_mask_enabled = False
+        if self.model.model.block_window is not None:
+            from .dflash2.cudagraph import (
+                BLOCK_WINDOW_PREFILL_KWARGS,
+                missing_prefill_attention_kwargs,
+            )
+
+            # dmtp_window_metadata sets static LoD bounds even in eager mode,
+            # where graph capture validation may never run.
+            try:
+                self._block_mask_enabled = not missing_prefill_attention_kwargs(
+                    BLOCK_WINDOW_PREFILL_KWARGS
+                )
+            except (TypeError, ValueError):
+                self._block_mask_enabled = False
+            if self._block_mask_enabled:
+                logger.info(
+                    "DMTP shared block-window mask enabled (window=%d)",
+                    self.window,
+                )
+
+    def _draft_group_id(self, layer_idx):
+        idx = self._layer_group_idx
+        return self.draft_kv_cache_group_ids[0 if idx is None else idx[layer_idx]]
 
     def capture(self, attn_states=None):
         super().capture(attn_states)
@@ -351,45 +433,65 @@ class DMTPSpeculator(DFlash2Speculator):
         n = batch.num_reqs
         upper = batch.seq_lens_cpu_upper_bound[:n].numpy()
         required = upper + self.num_query_per_req
-        if (required <= min(self.window, self.max_model_len)).all() and all(
-            (
-                required
-                <= self.block_tables.num_blocks.np[gid, batch.idx_mapping_np]
-                * self.block_tables.kernel_block_sizes[gid]
-            ).all()
+        limit = self.max_model_len
+        if not self._block_mask_enabled:
+            limit = min(self.window, limit)
+        allocations = [
+            self.block_tables.num_blocks.np[gid, batch.idx_mapping_np]
+            * self.block_tables.kernel_block_sizes[gid]
             for gid in self.draft_kv_cache_group_ids
+        ]
+        if (required <= limit).all() and all(
+            (required <= allocated).all() for allocated in allocations
         ):
+            self.separate_query = False
             return
         anchors = batch.seq_lens[:n] - rejected[:n]
-        # Resolve ambiguous page ownership and the anchor-relative window
-        # against the exact accepted lengths on the exceptional path.
+        # Rejections can bring the whole draft query back into allocated pages.
         lengths = anchors.cpu().tolist()
-        page_size = min(
-            self.block_tables.kernel_block_sizes[g]
-            for g in self.draft_kv_cache_group_ids
+        allocated = np.minimum.reduce(allocations)
+        exact_required = np.asarray(lengths) + self.num_query_per_req
+        reasons = (
+            ("near_max_model_len", (exact_required > self.max_model_len).any()),
+            ("unallocated_lookahead", (exact_required > allocated).any()),
+            (
+                "no_block_mask",
+                not self._block_mask_enabled and max(lengths) > self.window,
+            ),
         )
-        self.separate_query = any(
-            n > self.window
-            or n + self.num_query_per_req > self.max_model_len
-            or (n - 1) // page_size != (n + self.num_query_per_req - 1) // page_size
-            for n in lengths
-        )
-        page_indices = {}
-        if self.separate_query:
-            self.true_query_positions = anchors[:, None] + self.query_offsets
-            for gid in self.draft_kv_cache_group_ids:
-                table = self.block_tables.input_block_tables[gid]
-                size = self.block_tables.kernel_block_sizes[gid]
-                per_request = []
-                for i, n in enumerate(lengths):
-                    pos = torch.arange(max(0, n - self.window), n, device=self.device)
-                    per_request.append((table[i, pos // size].long(), pos % size))
-                page_indices[gid] = per_request
-        for i, layer in enumerate(self.model.model.layers):
-            group_index = self._layer_group_idx[i]
-            layer.self_attn.context_pages = page_indices.get(
-                self.draft_kv_cache_group_ids[group_index]
+        self.separate_query = any(active for _, active in reasons)
+        if not self.separate_query:
+            return
+        if (exact_required - self.num_query_per_req > allocated).any():
+            raise RuntimeError(
+                "DMTP draft KV allocation does not cover accepted context"
             )
+        max_anchor = max(lengths)
+        for reason, active in reasons:
+            if active and reason not in self._separate_query_logged:
+                self._separate_query_logged.add(reason)
+                logger.info(
+                    "DMTP separate_query fallback: reason=%s requests=%d max_anchor=%d",
+                    reason,
+                    n,
+                    max_anchor,
+                )
+
+        self.true_query_positions = anchors[:, None] + self.query_offsets
+        page_indices = {}
+        for gid in self.draft_kv_cache_group_ids:
+            table = self.block_tables.input_block_tables[gid]
+            size = self.block_tables.kernel_block_sizes[gid]
+            per_request = []
+            for i, length in enumerate(lengths):
+                pos = torch.arange(
+                    max(0, length - self.window), length, device=self.device
+                )
+                per_request.append((table[i, pos // size].long(), pos % size))
+            page_indices[gid] = per_request
+        for i, layer in enumerate(self.model.model.layers):
+            gid = self._draft_group_id(i)
+            layer.self_attn.context_pages = page_indices[gid]
 
     def _update_native(self, batch, hidden, anchors, rejected, dummy_run):
         n = batch.num_reqs
@@ -484,16 +586,16 @@ class DMTPSpeculator(DFlash2Speculator):
             last_sampled.reshape(-1)[slots],
             next_prefill_tokens.reshape(-1)[slots],
         )
-        self._update_native(
-            input_batch, last_hidden_states, anchors, num_rejected, dummy_run
-        )
-        if self.draft_logits is not None:
-            self.proposal_temps[:n].copy_(temperature[slots])
-            coins = torch.rand_like(self.coins[:n])
-            if get_tp_group().world_size > 1:
-                get_tp_group().broadcast(coins, src=0)
-            self.coins[:n].copy_(coins)
         try:
+            self._update_native(
+                input_batch, last_hidden_states, anchors, num_rejected, dummy_run
+            )
+            if self.draft_logits is not None:
+                self.proposal_temps[:n].copy_(temperature[slots])
+                coins = torch.rand_like(self.coins[:n])
+                if get_tp_group().world_size > 1:
+                    get_tp_group().broadcast(coins, src=0)
+                self.coins[:n].copy_(coins)
             result = super().propose(
                 input_batch,
                 attn_metadata,
@@ -559,6 +661,28 @@ class DMTPSpeculator(DFlash2Speculator):
         embeddings = self.model.model.mtp_prefix_conditioner(
             embeddings, self.native_hidden[:n]
         )
+        if self._block_mask_enabled and not self.separate_query and attn_metadata:
+            # Preserve the original device LoDs for subsequent graph replays.
+            attn_metadata = dict(attn_metadata)
+            windows = {}
+            for i, layer in enumerate(self.model.model.layers):
+                attn = layer.self_attn.attn
+                md = attn_metadata[attn.layer_name]
+                page_size = self.block_tables.kernel_block_sizes[
+                    self._draft_group_id(i)
+                ]
+                validate_dmtp_page_size(attn, page_size)
+                key = id(md), page_size
+                if key not in windows:
+                    windows[key] = dmtp_window_metadata(
+                        md,
+                        page_size,
+                        self.window,
+                        width,
+                        self.max_model_len,
+                        self.dtype,
+                    )
+                attn_metadata[attn.layer_name] = windows[key]
         block = self._run_model(
             num_tokens_padded,
             attn_metadata,

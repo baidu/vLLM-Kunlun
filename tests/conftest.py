@@ -19,6 +19,7 @@ Fixtures provided here:
 import importlib.util
 import logging
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -229,6 +230,51 @@ def stub_module_tree(stub_module, monkeypatch):
         return modules[name]
 
     return make
+
+
+@pytest.fixture
+def dmtp(stub_module_tree):
+    class BaseSpeculator:
+        @classmethod
+        def _validate_config(cls, config):
+            pass
+
+    for name, attrs in {
+        "kunlun_ops": {},
+        "safetensors": {"safe_open": None},
+        "vllm.compilation.backends": {"set_model_tag": nullcontext},
+        "vllm.config": {"set_current_vllm_config": nullcontext},
+        "vllm.config.compilation": {"CUDAGraphMode": SimpleNamespace(NONE=0)},
+        "vllm.distributed": {"get_tp_group": None},
+        "vllm.forward_context": {"set_forward_context": nullcontext},
+        "vllm.logger": {"init_logger": logging.getLogger},
+        "vllm.model_executor.model_loader.utils": {
+            "process_weights_after_loading": None
+        },
+        "vllm.model_executor.models.qwen3_5_mtp": {
+            "Qwen3_5MultiTokenPredictor": object
+        },
+        "vllm.utils.torch_utils": {"set_default_torch_dtype": nullcontext},
+        "vllm.v1.worker.gpu.attn_utils": {
+            "build_attn_metadata": None,
+            "init_attn_backend": None,
+        },
+        "vllm.v1.worker.gpu.cudagraph_utils": {
+            "AttentionState": lambda *args: args,
+            "CudaGraphManager": object,
+        },
+        "vllm_kunlun.v1.worker.gpu.spec_decode.dflash2.speculator": {
+            "DFlash2Speculator": BaseSpeculator
+        },
+    }.items():
+        stub_module_tree(name, **attrs)
+    path = REPO_ROOT / "vllm_kunlun/v1/worker/gpu/spec_decode/dmtp.py"
+    spec = importlib.util.spec_from_file_location(
+        "vllm_kunlun.v1.worker.gpu.spec_decode._dmtp_under_test", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture
