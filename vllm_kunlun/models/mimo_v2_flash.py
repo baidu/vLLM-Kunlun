@@ -250,11 +250,13 @@ class MiMoV2Attention(nn.Module):
         )
 
         self.rotary_emb = get_rope(
-            self.head_dim,
-            rotary_dim=self.head_dim,
+            head_size=self.head_dim,
             max_position=max_position_embeddings,
-            base=self.rope_theta,
-            partial_rotary_factor=partial_rotary_factor,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": self.rope_theta,
+                "partial_rotary_factor": partial_rotary_factor,
+            },
         )
 
         self.attention_sink_bias = (
