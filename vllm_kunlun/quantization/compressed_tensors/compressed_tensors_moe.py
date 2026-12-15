@@ -407,8 +407,8 @@ class KunlunCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMetho
         topk_group: Optional[int] = None,
         num_expert_group: Optional[int] = None,
         global_num_experts: int = -1,
-        scoring_func: str = "softmax",
-        routed_scaling_factor: float = 1.0,
+        scoring_func: Optional[str] = None,
+        routed_scaling_factor: Optional[float] = None,
         e_score_correction_bias: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
@@ -417,6 +417,16 @@ class KunlunCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMetho
         M, N = hidden_states.shape
         hidden_dim = layer.w2_weight.shape[1]
         top_k = self.moe.experts_per_token
+        if scoring_func is None:
+            scoring_func = getattr(layer, "scoring_func", "softmax")
+        if e_score_correction_bias is None:
+            e_score_correction_bias = getattr(layer, "e_score_correction_bias", None)
+        if num_expert_group is None:
+            num_expert_group = getattr(layer, "num_expert_group", None)
+        if topk_group is None:
+            topk_group = getattr(layer, "topk_group", None)
+        if routed_scaling_factor is None:
+            routed_scaling_factor = getattr(layer, "routed_scaling_factor", 1.0)
         normed_score = torch.empty(
             M, top_k, dtype=torch.float32, device=hidden_states.device
         )
@@ -439,16 +449,35 @@ class KunlunCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMetho
                 stable=True,
             )
         elif scoring_func == "sigmoid":
+            # Ungrouped sigmoid MoE models (e.g. MiniMax-M2) leave group args
+            # as None, which is equivalent to a single group of all experts.
+            n_group = 1 if num_expert_group is None else int(num_expert_group)
+            t_group = 1 if topk_group is None else int(topk_group)
+            if e_score_correction_bias is not None:
+                bias = (
+                    e_score_correction_bias.detach()
+                    .to(dtype=torch.float32, device=hidden_states.device)
+                    .reshape(1, -1)
+                    .contiguous()
+                )
+            else:
+                bias = torch.zeros(
+                    (1, global_num_experts),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
             torch.ops._C.moe_sigmoid_group_topk_norm(
                 x=router_logits,
                 norm_score=normed_score,
                 topk_index=topk_ids,
                 block_static=block_statistic,
-                bias=e_score_correction_bias,
-                n_group=num_expert_group,
-                topk_group=topk_group,
-                scale=routed_scaling_factor,
+                bias=bias,
+                n_group=n_group,
+                topk_group=t_group,
+                scale=float(routed_scaling_factor),
             )
+        else:
+            raise ValueError(f"Unsupported scoring function: {scoring_func}")
 
         if M * top_k > 768:
             moe_expand = torch.empty(
