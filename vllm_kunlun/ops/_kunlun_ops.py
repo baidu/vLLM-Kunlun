@@ -419,15 +419,30 @@ class KunlunOps:
                 stable=True,
             )
         elif scoring_func == "sigmoid":
+            n_group = 1 if num_expert_group is None else int(num_expert_group)
+            t_group = 1 if topk_group is None else int(topk_group)
+            if e_score_correction_bias is not None:
+                bias = (
+                    e_score_correction_bias.detach()
+                    .to(dtype=torch.float32, device=hidden_states.device)
+                    .reshape(1, -1)
+                    .contiguous()
+                )
+            else:
+                bias = torch.zeros(
+                    (1, global_num_experts),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
             torch.ops._C.moe_sigmoid_group_topk_norm(
                 x=router_logits,
                 topk_index=topk_ids,
                 norm_score=normed_score,
                 block_static=block_statistic,
-                bias=e_score_correction_bias,
+                bias=bias,
                 scale=1.0,
-                n_group=num_expert_group,
-                topk_group=topk_group,
+                n_group=n_group,
+                topk_group=t_group,
             )
 
         if w1_bias is not None or w2_bias is not None:
