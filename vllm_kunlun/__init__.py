@@ -159,6 +159,56 @@ _register_post_import_hook(
 )
 
 
+# --- hook 3b: EAGLE/MTP draft-path Triton kernels --------------------------
+# Kunlun XPU cannot JIT-compile Triton kernels (CUDA_ERROR_NOT_SUPPORTED at
+# load_binary), so MTP dies on the first request in
+# eagle_prepare_next_token_padded_kernel / eagle_step_slot_mapping_metadata_kernel.
+# Swap them for torch-native equivalents; slower but correct.
+def _spec_decode_utils_applied(mod):
+    # ``vllm.v1.spec_decode.llm_base_proposer`` imports this module, and the
+    # dispatcher fires while it is still executing. Patching then would read
+    # names (PADDING_SLOT_ID) that are not bound yet. Wait for the body to
+    # finish; the next import re-dispatches and applies the patch.
+    spec = getattr(mod, "__spec__", None)
+    if spec is not None and getattr(spec, "_initializing", False):
+        return True
+    return getattr(mod, "_kunlun_triton_free", False)
+
+
+def _spec_decode_utils_apply(mod):
+    import vllm_kunlun.v1.spec_decode.utils  # noqa: F401  (self-applies on import)
+
+
+def _llm_base_proposer_applied(mod):
+    spec = getattr(mod, "__spec__", None)
+    if spec is not None and getattr(spec, "_initializing", False):
+        return True
+    return getattr(mod, "_kunlun_triton_free", False)
+
+
+def _llm_base_proposer_apply(mod):
+    # The proposer imports the Triton kernels by value, so it must be patched
+    # after it has finished importing, not only via spec_decode.utils.
+    import vllm_kunlun.v1.spec_decode.utils as _u
+
+    _u._patch_proposer(mod)
+    mod._kunlun_triton_free = True
+
+
+_register_post_import_hook(
+    "vllm.v1.spec_decode.llm_base_proposer",
+    _llm_base_proposer_applied,
+    _llm_base_proposer_apply,
+)
+
+
+_register_post_import_hook(
+    "vllm.v1.spec_decode.utils",
+    _spec_decode_utils_applied,
+    _spec_decode_utils_apply,
+)
+
+
 # --- hook 4: apply_grammar_bitmask in vllm.v1.structured_output.utils -----
 # Replace the upstream xgrammar auto backend with torch_native on Kunlun XPU.
 def _grammar_bitmask_applied(mod):

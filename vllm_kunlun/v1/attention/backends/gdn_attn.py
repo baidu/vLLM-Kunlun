@@ -336,11 +336,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             # Only prefill batches use FLA chunk ops.
             # Pre-compute on CPU and async-copy to GPU to avoid
             # GPU→CPU sync (.tolist()) in prepare_chunk_indices.
-            from vllm.model_executor.layers.fla.ops.index import (
+            from vllm.third_party.flash_linear_attention.ops.index import (
                 prepare_chunk_indices,
                 prepare_chunk_offsets,
             )
-            from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
+            from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 
             gpu_device = query_start_loc.device
             chunk_indices = prepare_chunk_indices(

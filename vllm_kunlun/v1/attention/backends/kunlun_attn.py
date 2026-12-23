@@ -458,6 +458,10 @@ class KunlunAttentionMetadataBuilder:
         else AttentionCGSupport.UNIFORM_BATCH
     )
     supports_update_block_table: bool = True
+    # This class mirrors vLLM's AttentionMetadataBuilder ClassVars instead of
+    # inheriting from it, so new base-class flags must be restated here. False
+    # matches the base default and this __init__ takes no block_table_width.
+    requires_block_table_width: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -917,7 +921,43 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
                     in inspect.signature(kunlun_ops.speculative_attention).parameters
                 )
                 setattr(self, "_spec_attn_has_max_window_size", has_max_window_size)
-            if has_max_window_size:
+            # Speculative decoding must be dispatched first: the
+            # ``max_window_size`` branch below hardcodes ``qlen=1`` (it predates
+            # MTP), which silently drops every query token past the first per
+            # request. That makes position 0 attend to the draft token's KV and
+            # corrupts verification, so only non-spec decode may take it.
+            if attn_metadata.is_speculative:
+                batch_size = attn_metadata.num_decodes
+                query_seq_len, head_num, head_dim = decode_query.shape
+                assert query_seq_len % batch_size == 0
+                qlen = query_seq_len // batch_size
+                out = output[:num_decode_tokens]
+                assert out.is_contiguous()
+                _spec_kwargs = {}
+                if has_max_window_size:
+                    _spec_kwargs["max_window_size"] = (
+                        self.sliding_window if self.sliding_window is not None else -1
+                    )
+                kunlun_ops.speculative_attention(
+                    out=out.view(batch_size, qlen, head_num, self.head_size),
+                    q=decode_query.view(batch_size, qlen, head_num, head_dim),
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    context_lens_cpu=decode_meta.seq_lens_tensor_cpu,
+                    context_lens_xpu=decode_meta.seq_lens_tensor,
+                    batch_num=batch_size,
+                    qlen=qlen,
+                    max_context_len=decode_meta.max_model_len,
+                    head_num=self.num_heads,
+                    head_dim=self.head_size,
+                    scale=self.scale,
+                    kv_head_num=self.num_kv_heads,
+                    block_size=key_cache.shape[2],
+                    max_num_blocks_per_seq=decode_meta.block_tables.shape[1],
+                    block_tables=tmp_block_tables,
+                    **_spec_kwargs,
+                )
+            elif has_max_window_size:
                 # kunlun_ops.speculative_attention is not support max_window_size parameter in torch29
                 kunlun_ops.speculative_attention(
                     out=output[:num_decode_tokens],
@@ -946,7 +986,7 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
                         self.sinks.to(torch.float32) if self.sinks is not None else None
                     ),
                 )
-            elif not attn_metadata.is_speculative:
+            else:
                 kunlun_ops.paged_attention(
                     x=decode_query,
                     k_cache=key_cache,
@@ -958,32 +998,6 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
                     is_causal=True,
                     out=output[:num_decode_tokens],
                     vo_head_dim=self.head_size,
-                )
-            else:
-                batch_size = attn_metadata.num_decodes
-                query_seq_len, head_num, head_dim = decode_query.shape
-                assert query_seq_len % batch_size == 0
-                qlen = query_seq_len // batch_size
-                out = output[:num_decode_tokens]
-                assert out.is_contiguous()
-
-                kunlun_ops.speculative_attention(
-                    out=out.view(batch_size, qlen, head_num, self.head_size),
-                    q=decode_query.view(batch_size, qlen, head_num, head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    context_lens_cpu=decode_meta.seq_lens_tensor_cpu,
-                    context_lens_xpu=decode_meta.seq_lens_tensor,
-                    batch_num=batch_size,
-                    qlen=qlen,
-                    max_context_len=decode_meta.max_model_len,
-                    head_num=self.num_heads,
-                    head_dim=self.head_size,
-                    scale=0.0,
-                    kv_head_num=self.num_kv_heads,
-                    block_size=key_cache.shape[2],
-                    max_num_blocks_per_seq=decode_meta.block_tables.shape[1],
-                    block_tables=tmp_block_tables,
                 )
         # Reshape the output tensor.
         return output.view(-1, self.num_heads * self.head_size)
