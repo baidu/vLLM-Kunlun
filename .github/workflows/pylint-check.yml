@@ -19,7 +19,10 @@ jobs:
 
       - name: Install tools
         run: |
-          pip install black isort ruff
+          # Pin black to the same version as .pre-commit-config.yaml so the CI
+          # result is reproducible and does not depend on whatever happens to
+          # be the latest (possibly pre-release) black on PyPI at run time.
+          pip install black==26.1.0 isort ruff
 
       - name: Get changed python files
         id: changed
@@ -46,7 +49,9 @@ jobs:
       - name: Run black
         if: steps.changed.outputs.files != ''
         run: |
-          echo "${{ steps.changed.outputs.files }}" | xargs black --check
+          # --diff prints the exact reformatting black wants, so failures are
+          # actionable from the log without having to reproduce them locally.
+          echo "${{ steps.changed.outputs.files }}" | xargs black --check --diff
 
       - name: Run isort
         if: steps.changed.outputs.files != ''
