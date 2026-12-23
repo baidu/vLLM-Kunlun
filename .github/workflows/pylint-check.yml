@@ -19,10 +19,10 @@ jobs:
 
       - name: Install tools
         run: |
-          # Pin black to the same version as .pre-commit-config.yaml so the CI
-          # result is reproducible and does not depend on whatever happens to
-          # be the latest (possibly pre-release) black on PyPI at run time.
-          pip install black==26.1.0 isort ruff
+          # Pin tool versions to the same versions as .pre-commit-config.yaml so
+          # CI results are reproducible and do not depend on whatever happens to
+          # be the latest (possibly pre-release) version on PyPI at run time.
+          pip install black==26.1.0 isort==5.13.2 ruff==0.14.14
 
       - name: Get changed python files
         id: changed
@@ -43,7 +43,7 @@ jobs:
       - name: Run ruff
         if: steps.changed.outputs.files != ''
         run: |
-          echo "${{ steps.changed.outputs.files }}" | xargs ruff check --fix
+          echo "${{ steps.changed.outputs.files }}" | xargs ruff check
         continue-on-error: true
 
       - name: Run black

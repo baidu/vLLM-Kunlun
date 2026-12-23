@@ -133,6 +133,14 @@ class KunlunPlatform(Platform):
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"  # noqa
 
     @classmethod
+    def check_runner_kv_caches_multi_layer(cls) -> None:
+        # Same no-op as cuda/rocm/xpu/cpu: this platform reuses vLLM's
+        # GPUModelRunner, whose runner_kv_caches tolerates several attention
+        # layers sharing a layer index (e.g. an MTP draft layer next to the
+        # target model). The base class raises NotImplementedError instead.
+        pass
+
+    @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
         """Stub for Kunlun XPU; SM/CU concept not used. Return a reasonable
         fixed value used only for heuristics in upstream vllm code paths."""

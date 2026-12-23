@@ -31,6 +31,29 @@ class FusedRecurrentFunction(torch.autograd.Function):
         num_accepted_tokens: Optional[torch.Tensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
     ):
+        if num_accepted_tokens is not None:
+            # The native op's spec-decode branch writes the state after token
+            # ``accepted-1`` into column 0 instead of the state after token 0,
+            # which corrupts the next step's initial state. Use the torch
+            # recurrence for this path; the native op stays for non-spec.
+            from vllm_kunlun.ops.fla.torch_gated_delta_rule import (
+                fused_recurrent_gated_delta_rule_spec,
+            )
+
+            return fused_recurrent_gated_delta_rule_spec(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale,
+                initial_state,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                use_qk_l2norm_in_kernel,
+            )
+
         o, ht_output = kunlun_ops.fused_recurrent_gated_delta_rule_fwdv2(
             q.contiguous(),
             k.contiguous(),

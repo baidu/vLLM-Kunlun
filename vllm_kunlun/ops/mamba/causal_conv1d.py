@@ -83,8 +83,13 @@ def torch_causal_conv1d_update_spec(
         tmp_conv_state = conv_state[conv_state_indices[i]]
         state_len = tmp_conv_state.shape[-2]
         hidden_states_i = hidden_states[i]
+        # ``num_accepted_tokens[i]`` is a 0-d device tensor. On Kunlun XPU
+        # ``2 + tensor(4)`` evaluates to 0 when used as a slice bound, which
+        # silently yields an empty slice instead of the history rows. Convert
+        # to a Python int so the bound is computed on the host.
+        num_accepted = int(num_accepted_tokens[i])
         hidden_states_new = torch.cat(
-            [tmp_conv_state[: (2 + num_accepted_tokens[i]), :], hidden_states_i], dim=0
+            [tmp_conv_state[: (2 + num_accepted), :], hidden_states_i], dim=0
         ).to(weight.dtype)
 
         hidden_states_new = hidden_states_new.unsqueeze(0)

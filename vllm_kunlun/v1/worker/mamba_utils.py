@@ -8,7 +8,11 @@ from typing import Any
 
 import torch
 from vllm.config import CacheConfig
-from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    MambaStateCopyFunc,
+    get_conv_copy_spec,
+    is_conv_state_dim_first,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -77,23 +81,349 @@ def batch_memcpy(src_ptrs, dst_ptrs, sizes):
 
 @dataclasses.dataclass
 class MambaSpecDecodeGPUContext:
-    """Stub for the GPU spec-decode fused path on hybrid Mamba models.
+    """GPU spec-decode state copies for hybrid Mamba models on Kunlun XPU.
 
-    ``mamba_cache_mode == "align"`` (i.e. prefix caching) is implemented natively
-    in ``vllm_kunlun.v1.worker.gpu.model_states.mamba_hybrid``, so this context is
-    only needed when speculative decoding runs on a hybrid model -- which is not
-    implemented on Kunlun XPU. The class stays importable so ``mamba_hybrid``
-    loads; calling into it fails loudly rather than silently producing wrong
-    state.
+    Upstream implements this with Triton kernels
+    (``postprocess_mamba_fused_kernel`` / ``precopy_mamba_align_fused_kernel``),
+    which Kunlun XPU cannot JIT-compile. Kunlun ships native equivalents in
+    ``xspeedgate_ops`` with identical signatures, so this class keeps the
+    upstream interface and dispatches to the native ops instead.
+
+    Semantics are the upstream ones, unchanged:
+    - postprocess: after verification, save the running state at the
+      block-aligned position, shifting the conv window by ``accept_token_bias``
+      and selecting the accepted column for temporal states.
+    - precopy: before the forward pass, migrate each request's state from its
+      previous block column into the new window block.
+
+    Metadata layout matches ``_native_align_layout`` in
+    ``v1/worker/gpu/model_states/mamba_hybrid.py``: 8 int arrays describing
+    every (layer, state_type) tensor, plus per-group block-table pointers.
     """
 
+    # Per-(layer, state_type) byte-copy metadata, indexed by state_idx.
+    state_base_addrs: torch.Tensor
+    state_block_strides: torch.Tensor
+    state_elem_sizes: torch.Tensor
+    state_inner_sizes: torch.Tensor
+    state_conv_widths: torch.Tensor
+    state_group_indices: torch.Tensor
+    state_dim_row_count: torch.Tensor
+    state_dim_row_stride: torch.Tensor
+
+    block_size: int
+    num_layers: int
+    num_state_types: int
+    mamba_group_ids: list[int]
+    num_groups: int
+
+    num_accepted_tokens_out: torch.Tensor
+
+    block_table_ptrs: torch.Tensor
+    block_table_stride_req: int = 0
+
+    # Staging buffers the runner fills in _prepare_inputs / preprocess_mamba.
+    mamba_state_idx_buf: CpuGpuBuffer | None = None
+    num_scheduled_tokens_buf: CpuGpuBuffer | None = None
+    num_computed_tokens_buf: CpuGpuBuffer | None = None
+    num_draft_tokens_buf: CpuGpuBuffer | None = None
+    precopy_src_col_buf: CpuGpuBuffer | None = None
+    precopy_token_bias_buf: CpuGpuBuffer | None = None
+
+    is_initialized: bool = False
+
+    # SD conv states cannot express a window shift through the DS-shaped
+    # precopy op, so they are copied as one flat scalar row (see
+    # ``_conv_flat_metadata``). Populated alongside the main metadata.
+    _conv_flat: list[tuple[int, list[torch.Tensor]]] = dataclasses.field(
+        default_factory=list
+    )
+    # Temporal-only metadata for precopy: the native op's SD conv branch does
+    # not implement window shifts, so conv states are excluded here and handled
+    # through ``_conv_flat`` instead.
+    _temporal_metadata: list[torch.Tensor] = dataclasses.field(default_factory=list)
+    _state_tensors: list[torch.Tensor] = dataclasses.field(default_factory=list)
+
     @classmethod
-    def create(cls, *args, **kwargs) -> "MambaSpecDecodeGPUContext":
-        raise NotImplementedError(
-            "Speculative decoding on a hybrid Mamba model is not implemented on "
-            "Kunlun XPU (MambaSpecDecodeGPUContext). Prefix caching alone does "
-            "not need it."
+    def create(
+        cls,
+        max_num_reqs: int,
+        kv_cache_config: KVCacheConfig,
+        num_state_types: int,
+        device: torch.device,
+        make_buffer: Callable[..., CpuGpuBuffer],
+    ) -> "MambaSpecDecodeGPUContext":
+        """Allocate buffers; byte metadata is filled in later."""
+        mamba_group_ids, mamba_spec = get_mamba_groups(kv_cache_config)
+        num_layers = sum(
+            len(kv_cache_config.kv_cache_groups[gid].layer_names)
+            for gid in mamba_group_ids
         )
+        total_states = num_layers * num_state_types
+
+        def _zeros(dtype):
+            return torch.zeros(total_states, dtype=dtype, device=device)
+
+        return cls(
+            state_base_addrs=_zeros(torch.int64),
+            state_block_strides=_zeros(torch.int64),
+            state_elem_sizes=_zeros(torch.int32),
+            state_inner_sizes=_zeros(torch.int64),
+            state_conv_widths=_zeros(torch.int32),
+            state_group_indices=_zeros(torch.int32),
+            state_dim_row_count=_zeros(torch.int32),
+            state_dim_row_stride=_zeros(torch.int64),
+            block_size=mamba_spec.block_size,
+            num_layers=num_layers,
+            num_state_types=num_state_types,
+            mamba_group_ids=mamba_group_ids,
+            num_groups=len(mamba_group_ids),
+            num_accepted_tokens_out=torch.zeros(
+                max_num_reqs, dtype=torch.int32, device=device
+            ),
+            block_table_ptrs=torch.zeros(
+                len(mamba_group_ids), dtype=torch.int64, device=device
+            ),
+            mamba_state_idx_buf=make_buffer(max_num_reqs, dtype=torch.int32),
+            num_scheduled_tokens_buf=make_buffer(max_num_reqs, dtype=torch.int32),
+            num_computed_tokens_buf=make_buffer(max_num_reqs, dtype=torch.int32),
+            num_draft_tokens_buf=make_buffer(max_num_reqs, dtype=torch.int32),
+            precopy_src_col_buf=make_buffer(max_num_reqs, dtype=torch.int32),
+            precopy_token_bias_buf=make_buffer(max_num_reqs, dtype=torch.int32),
+            is_initialized=False,
+        )
+
+    def _conv_flat_metadata(self, values, conv_groups):
+        """Synthetic one-row DS view of the SD conv states for precopy.
+
+        The native precopy op shifts the window only in its DS branch (per dim
+        row). An SD conv state ``(state_len, dim)`` is equivalent to a single
+        DS row of ``state_len * dim`` scalars with the bias scaled by ``dim``:
+        source offset ``bias*dim*elem`` and length ``(state_len-bias)*dim*elem``
+        are exactly the SD copy. Mirrors ``_native_align_layout``.
+        """
+        out = []
+        dtypes = (
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int64,
+        )
+        for inner_size, indices in conv_groups.items():
+            flat = [[column[i] for i in indices] for column in values]
+            flat[3] = [1] * len(indices)
+            flat[4] = [values[4][i] * inner_size for i in indices]
+            flat[6] = [1] * len(indices)
+            flat[7] = [values[4][i] * inner_size * values[2][i] for i in indices]
+            out.append(
+                (
+                    inner_size,
+                    [
+                        torch.tensor(v, dtype=dt, device=self.state_base_addrs.device)
+                        for v, dt in zip(flat, dtypes)
+                    ],
+                )
+            )
+        return out
+
+    def initialize_from_forward_context(
+        self,
+        kv_cache_config: KVCacheConfig,
+        forward_context: dict[str, Any],
+        mamba_state_copy_funcs: tuple[MambaStateCopyFunc, ...],
+        block_tables: list[torch.Tensor],
+    ) -> None:
+        """Cache byte-layout metadata for every mamba state tensor.
+
+        Idempotent: metadata is static after model load, so this runs once per
+        worker.
+        """
+        if self.is_initialized:
+            return
+
+        values = [[] for _ in range(8)]
+        conv_groups: dict[int, list[int]] = {}
+        temporal_indices: list[int] = []
+        state_tensors: list[torch.Tensor] = []
+        idx = 0
+        for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
+            layer_names = kv_cache_config.kv_cache_groups[mamba_group_id].layer_names
+            for layer_name in layer_names:
+                attention = forward_context[layer_name]
+                kv_caches: list[torch.Tensor] = attention.kv_cache
+                for state_type_idx, state in enumerate(kv_caches):
+                    is_conv = (
+                        mamba_state_copy_funcs[state_type_idx] is get_conv_copy_spec
+                    )
+                    row = [
+                        state.data_ptr(),
+                        (state.stride(0) if state.dim() > 1 else state.numel())
+                        * state.element_size(),
+                        state.element_size(),
+                        state.stride(1) if is_conv else state[0].numel(),
+                        state.size(1) if is_conv else 0,
+                        group_local_idx,
+                        0,
+                        0,
+                    ]
+                    if is_conv:
+                        if is_conv_state_dim_first():
+                            raise NotImplementedError(
+                                "spec decode with the DS conv state layout is "
+                                "not implemented on Kunlun XPU"
+                            )
+                        if state.dim() != 3 or state.stride(2) != 1:
+                            raise ValueError(
+                                "native SD copy requires contiguous conv token rows, "
+                                f"got shape {tuple(state.shape)} "
+                                f"stride {tuple(state.stride())}"
+                            )
+                        conv_groups.setdefault(state.size(2), []).append(idx)
+                    else:
+                        temporal_indices.append(idx)
+                    for target, value in zip(values, row):
+                        target.append(value)
+                    state_tensors.append(state)
+                    idx += 1
+
+        dtypes = (
+            torch.int64,
+            torch.int64,
+            torch.int32,
+            torch.int64,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int64,
+        )
+        device = self.state_base_addrs.device
+        (
+            self.state_base_addrs,
+            self.state_block_strides,
+            self.state_elem_sizes,
+            self.state_inner_sizes,
+            self.state_conv_widths,
+            self.state_group_indices,
+            self.state_dim_row_count,
+            self.state_dim_row_stride,
+        ) = [torch.tensor(v, dtype=dt, device=device) for v, dt in zip(values, dtypes)]
+        self._conv_flat = self._conv_flat_metadata(values, conv_groups)
+        temporal = [m[temporal_indices].contiguous() for m in self._metadata()]
+        if temporal:
+            # Temporal copies vectorize with uint64 loads; match the dtype the
+            # native op expects for the element-size column.
+            temporal[2] = temporal[2].to(torch.int64)
+        self._temporal_metadata = temporal
+        # Keep the tensors alive: the metadata holds raw data_ptr() values.
+        self._state_tensors = state_tensors
+
+        assert (
+            len(block_tables) == self.num_groups
+        ), f"expected {self.num_groups} block tables, got {len(block_tables)}"
+        strides = {bt.stride(0) for bt in block_tables}
+        assert (
+            len(strides) == 1
+        ), f"all mamba block tables must share stride(0), got {strides}"
+        self.block_table_stride_req = int(next(iter(strides)))
+        for i, bt in enumerate(block_tables):
+            self.block_table_ptrs[i] = bt.data_ptr()
+
+        self.is_initialized = True
+
+    def _metadata(self) -> list[torch.Tensor]:
+        return [
+            self.state_base_addrs,
+            self.state_block_strides,
+            self.state_elem_sizes,
+            self.state_inner_sizes,
+            self.state_conv_widths,
+            self.state_group_indices,
+            self.state_dim_row_count,
+            self.state_dim_row_stride,
+        ]
+
+    def run_fused_postprocess(
+        self,
+        num_reqs: int,
+        num_accepted_tokens_gpu: torch.Tensor,
+        mamba_state_idx_gpu: torch.Tensor,
+        num_scheduled_tokens_gpu: torch.Tensor,
+        num_computed_tokens_gpu: torch.Tensor,
+        num_draft_tokens_gpu: torch.Tensor,
+    ) -> None:
+        """Save the running state at the block-aligned position (native op)."""
+        if num_reqs == 0 or not self.is_initialized:
+            return
+
+        # The op only overwrites entries where src_block == dest_block, so
+        # seed it with the current counts to preserve the rest.
+        self.num_accepted_tokens_out[:num_reqs].copy_(
+            num_accepted_tokens_gpu[:num_reqs]
+        )
+
+        torch.ops.xspeedgate_ops.postprocess_mamba(
+            num_accepted_tokens_gpu,
+            mamba_state_idx_gpu,
+            num_scheduled_tokens_gpu,
+            num_computed_tokens_gpu,
+            num_draft_tokens_gpu,
+            self.block_table_ptrs,
+            self.block_table_stride_req,
+            *self._metadata(),
+            self.num_accepted_tokens_out,
+            None,  # idx_mapping: V1 decision arrays are already in req order
+            num_reqs,
+            self.block_size,
+            False,  # precomputed_new_computed: V1 passes the real triple
+            is_conv_state_dim_first(),
+        )
+
+    def run_fused_precopy(
+        self,
+        num_reqs: int,
+        state_idx_gpu: torch.Tensor,
+        src_col_gpu: torch.Tensor,
+        token_bias_gpu: torch.Tensor,
+        idx_mapping: torch.Tensor | None,
+    ) -> None:
+        """Migrate each request's previous running block into its new window."""
+        if num_reqs == 0 or not self.is_initialized:
+            return
+
+        if self._temporal_metadata:
+            torch.ops.xspeedgate_ops.precopy_mamba_align_fused_kernel(
+                state_idx_gpu,
+                src_col_gpu,
+                token_bias_gpu,
+                self.block_table_ptrs,
+                self.block_table_stride_req,
+                *self._temporal_metadata,
+                idx_mapping,
+                num_reqs,
+                1024,
+                is_conv_state_dim_first(),
+                1,
+            )
+        # SD conv needs the flat one-row view with the bias scaled by the
+        # contiguous row size (dim).
+        for inner_size, conv_metadata in self._conv_flat:
+            torch.ops.xspeedgate_ops.precopy_mamba_align_fused_kernel(
+                state_idx_gpu,
+                src_col_gpu,
+                token_bias_gpu * inner_size,
+                self.block_table_ptrs,
+                self.block_table_stride_req,
+                *conv_metadata,
+                idx_mapping,
+                num_reqs,
+                1024,
+                True,
+                1,
+            )
 
 
 class _UnsupportedTritonKernel:
@@ -298,23 +628,72 @@ def preprocess_mamba(
     do_mamba_copy_block(copy_bufs)
 
 
+# --- upstream helpers this module shadows ---------------------------------
+# ``vllm.v1.worker.mamba_utils`` is redirected to this file, so the V1 model
+# runner's spec-decode helpers (``stage_postprocess_inputs_to_gpu`` and
+# friends) have to be reachable from here. They are pure Python with no Triton
+# launch, so they are delegated to the real upstream module rather than copied:
+# loading it by path keeps the semantics tied to the vLLM version in use.
+_upstream_mamba_utils = None
+
+
+def _upstream():
+    """Load the real ``vllm.v1.worker.mamba_utils`` that this module shadows."""
+    global _upstream_mamba_utils
+    if _upstream_mamba_utils is None:
+        import importlib.util
+        import os
+        import sys
+
+        import vllm.v1.worker as _worker_pkg
+
+        path = os.path.join(os.path.dirname(_worker_pkg.__file__), "mamba_utils.py")
+        spec = importlib.util.spec_from_file_location(
+            "_vllm_upstream_mamba_utils", path
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _upstream_mamba_utils = module
+    return _upstream_mamba_utils
+
+
+def stage_postprocess_inputs_to_gpu(*args, **kwargs):
+    """Stage per-request inputs for the fused postprocess (upstream impl)."""
+    return _upstream().stage_postprocess_inputs_to_gpu(*args, **kwargs)
+
+
+def postprocess_mamba_align_gpu(*args, **kwargs):
+    """Align-mode postprocess; drives ``ctx.run_fused_postprocess`` (upstream)."""
+    return _upstream().postprocess_mamba_align_gpu(*args, **kwargs)
+
+
+def postprocess_mamba_all(*args, **kwargs):
+    """``mamba_cache_mode == "all"`` postprocess (upstream impl)."""
+    return _upstream().postprocess_mamba_all(*args, **kwargs)
+
+
+def preprocess_mamba_all_specdec(*args, **kwargs):
+    """``mamba_cache_mode == "all"`` spec-decode preprocess (upstream impl)."""
+    return _upstream().preprocess_mamba_all_specdec(*args, **kwargs)
+
+
+def cleanup_mamba_state_idx(*args, **kwargs):
+    """Drop finished/preempted requests from ``mamba_state_idx`` (upstream)."""
+    return _upstream().cleanup_mamba_state_idx(*args, **kwargs)
+
+
 @dataclasses.dataclass
 class MambaBuffers:
     """Single owner for all mamba-specific runner buffers.
 
-    On Kunlun XPU, speculative decoding with hybrid models is not supported,
-    so postprocess_align is always None. Plain ``align`` mode (prefix caching)
-    needs no context here: it is handled by the model-state overlay
-    (``v1/worker/gpu/model_states/mamba_hybrid.py``).
+    ``preprocess`` is needed whenever ``mamba_cache_mode == "align"``;
+    ``postprocess_align`` is needed only when align is combined with
+    speculative decoding on a hybrid model, and is ``None`` otherwise.
     """
 
     preprocess: MambaCopyBuffers
-    # TODO(kunlun): MambaSpecDecodeGPUContext is not implemented on Kunlun XPU.
-    # postprocess_align is required when running speculative decoding on a hybrid
-    # model (e.g. DeepSeek V4 flash). When that use case is needed, implement
-    # MambaSpecDecodeGPUContext in this file (referencing vllm 0.25.1 upstream)
-    # and replace the None stub below.
-    postprocess_align: None = None
+    postprocess_align: MambaSpecDecodeGPUContext | None = None
 
     @classmethod
     def create(
@@ -326,19 +705,21 @@ class MambaBuffers:
         device=None,
         with_postprocess_align: bool = False,
     ) -> "MambaBuffers":
-        if with_postprocess_align:
-            # TODO(kunlun): implement MambaSpecDecodeGPUContext for spec-decode
-            # + hybrid model support (e.g. DeepSeek V4 flash).
-            raise NotImplementedError(
-                "Speculative decoding on hybrid Mamba models is not yet "
-                "supported on Kunlun XPU. Need to implement "
-                "MambaSpecDecodeGPUContext."
-            )
         return cls(
             preprocess=MambaCopyBuffers.create(
                 max_num_reqs, kv_cache_config, copy_funcs, make_buffer
             ),
-            postprocess_align=None,
+            postprocess_align=(
+                MambaSpecDecodeGPUContext.create(
+                    max_num_reqs=max_num_reqs,
+                    kv_cache_config=kv_cache_config,
+                    num_state_types=len(copy_funcs),
+                    device=device,
+                    make_buffer=make_buffer,
+                )
+                if with_postprocess_align
+                else None
+            ),
         )
 
 
