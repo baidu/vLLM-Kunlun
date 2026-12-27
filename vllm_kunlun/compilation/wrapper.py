@@ -197,9 +197,18 @@ class TorchCompileWithNoGuardsWrapper:
                 options=options if options else None,
             )
 
+        self._bytecode_hook_handle = None
         if envs.VLLM_USE_BYTECODE_HOOK and mode != CompilationMode.STOCK_TORCH_COMPILE:
-            torch._dynamo.convert_frame.register_bytecode_hook(self.bytecode_hook)
+            register_hook = torch._dynamo.convert_frame.register_bytecode_hook
+            self._bytecode_hook_handle = register_hook(self.bytecode_hook)
             self._compiled_bytecode: CodeType | None = None
+
+    def cleanup(self) -> None:
+        """Remove the Dynamo hook owned by this model instance."""
+        handle = getattr(self, "_bytecode_hook_handle", None)
+        if handle is not None:
+            handle.remove()
+            self._bytecode_hook_handle = None
 
     def aot_compile(self, *args: Any, **kwargs: Any) -> Any:
         if not hasattr(self._compiled_callable, "aot_compile"):
