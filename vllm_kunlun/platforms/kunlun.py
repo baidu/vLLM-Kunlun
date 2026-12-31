@@ -1,5 +1,6 @@
 """kunlun"""
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import psutil
@@ -105,8 +106,17 @@ class KunlunPlatform(Platform):
         return self._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM)
 
     def is_sleep_mode_available(self) -> bool:
-        """is_sleep_mode_available"""
-        return self._enum == PlatformEnum.CUDA
+        """Whether vLLM sleep mode can run on this Kunlun runtime.
+
+        Sleep mode allocates weights and KV cache through the driver VMM API
+        (``cuMemCreate`` / ``cuMemMap`` ...).  Kunlun implements it with the
+        FAKE UVA scheme, which the runtime only enables when
+        ``CUDA_FAKE_UVA_ENABLE=1``; without that switch every VMM call
+        returns ``CUDA_ERROR_NOT_SUPPORTED`` and the engine dies while
+        creating the KV cache.  Report support only when the switch is on so
+        ``--enable-sleep-mode`` fails fast with a clear message otherwise.
+        """
+        return os.environ.get("CUDA_FAKE_UVA_ENABLE", "0") == "1"
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:

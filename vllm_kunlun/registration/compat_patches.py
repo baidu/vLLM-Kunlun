@@ -301,11 +301,11 @@ def _apply_mla_prefill_backend(module: ModuleType) -> None:
 
 
 def _bind_kv_cache_applied(module: ModuleType) -> bool:
-    """Return whether ``bind_kv_cache`` is absent or already Kunlun's."""
+    """Return whether both gpu_model_runner patches are already in effect."""
     fn = getattr(module, "bind_kv_cache", None)
-    if fn is None:
-        return True
-    return getattr(fn, "__module__", "").startswith("vllm_kunlun")
+    if fn is not None and not getattr(fn, "__module__", "").startswith("vllm_kunlun"):
+        return False
+    return _reload_sleep_applied(module)
 
 
 def _apply_bind_kv_cache(module: ModuleType) -> None:
@@ -315,6 +315,8 @@ def _apply_bind_kv_cache(module: ModuleType) -> None:
     from vllm_kunlun.v1.worker.utils import bind_kv_cache
 
     module.bind_kv_cache = bind_kv_cache
+    if not _reload_sleep_applied(module):
+        _apply_reload_sleep_patch(module)
 
 
 # --- vllm.model_executor.models.qwen3_vl: disable Triton kernels ----------
@@ -438,6 +440,12 @@ def _apply_memory_pool_patch(module: ModuleType) -> None:
     CUDA memory pools do not exist on Kunlun devices.  The replacement keeps
     the original behavior on every other platform, so this patch is safe even
     in mixed deployments where the class is shared.
+
+    Sleep mode is the exception: it relies on the CuMemAllocator pools (backed
+    by the FAKE UVA VMM runtime, ``CUDA_FAKE_UVA_ENABLE=1``) to offload or
+    discard weights and KV cache, so the real context must stay in effect
+    there.  Bypassing it would silently allocate everything outside the pools
+    and ``/sleep`` would then free nothing.
     """
     from contextlib import nullcontext
 
@@ -446,7 +454,10 @@ def _apply_memory_pool_patch(module: ModuleType) -> None:
     def patched(self, tag: str):
         from vllm.platforms import current_platform
 
-        if type(current_platform).__name__ == "KunlunPlatform":
+        if (
+            type(current_platform).__name__ == "KunlunPlatform"
+            and not self.vllm_config.model_config.enable_sleep_mode
+        ):
             return nullcontext()
         return original(self, tag)
 
@@ -454,6 +465,123 @@ def _apply_memory_pool_patch(module: ModuleType) -> None:
     module.Worker._kunlun_memory_pool_patched = True
     logging.getLogger("vllm_kunlun").info(
         "[KunlunPlugin] patched Worker._maybe_get_memory_pool_context"
+    )
+
+
+# --- vllm.v1.worker.gpu_model_runner: remap weights before reload -------
+
+
+def _reload_sleep_applied(module: ModuleType) -> bool:
+    """Return whether reload_weights already remaps sleeping weights."""
+    runner = getattr(module, "GPUModelRunner", None)
+    if runner is None:
+        # Not the gpu_model_runner module (this pair is reused for other
+        # targets); nothing to patch here.
+        return True
+    fn = getattr(runner, "reload_weights", None)
+    return fn is None or getattr(fn, "_kunlun_sleep_reload_patched", False)
+
+
+def _apply_reload_sleep_patch(module: ModuleType) -> None:
+    """Remap the weights pool before an in-place reload while asleep.
+
+    After ``/sleep?level=2`` (or any sleep that discarded the weights) the
+    weights VMM range is unmapped: the virtual addresses are kept, but no
+    physical memory backs them.  Calling ``reload_weights`` in that state
+    writes through the stale mappings and corrupts the XPU context (-707),
+    after which the next CUDA-graph replay fails and the engine dies.
+
+    Level-2 wake-up normally remaps via ``wake_up?tags=weights`` first; this
+    guard makes a standalone ``reload_weights`` (the ``2-reload`` path) do the
+    same.  ``is_asleep`` is per-allocation state maintained by vLLM's
+    CuMemAllocator, so the check is idempotent: once ``wake_up`` ran, the flag
+    is cleared and the remap is skipped.
+    """
+    import functools
+
+    original = module.GPUModelRunner.reload_weights
+
+    @functools.wraps(original)
+    def patched(self, *args, **kwargs):
+        if self.vllm_config.model_config.enable_sleep_mode:
+            from vllm.device_allocator.cumem import CuMemAllocator
+
+            allocator = CuMemAllocator.get_instance()
+            if any(
+                data.tag == "weights" and data.is_asleep
+                for data in allocator.pointer_to_data.values()
+            ):
+                allocator.wake_up(tags=["weights"])
+        return original(self, *args, **kwargs)
+
+    patched._kunlun_sleep_reload_patched = True
+    module.GPUModelRunner.reload_weights = patched
+    logging.getLogger("vllm_kunlun").info(
+        "[KunlunPlugin] patched GPUModelRunner.reload_weights sleep remap"
+    )
+
+
+def _sleep_rpc_applied(module: ModuleType) -> bool:
+    return getattr(module.EngineCore.collective_rpc, "_kunlun_sleep_rpc", False)
+
+
+def _apply_sleep_rpc_patch(module: ModuleType) -> None:
+    from functools import wraps
+
+    original = module.EngineCore.collective_rpc
+
+    @wraps(original)
+    def patched(self, method, timeout=None, args=(), kwargs=None):
+        executor = self.model_executor
+        if method == "reload_weights" and "weights" in executor.sleeping_tags:
+            # Use the executor entry point so the allocator and its tag state
+            # agree. The scheduler remains paused until KV cache is woken.
+            executor.wake_up(tags=["weights"])
+        return original(self, method, timeout, args, kwargs)
+
+    patched._kunlun_sleep_rpc = True
+    module.EngineCore.collective_rpc = patched
+
+
+# --- vllm.device_allocator: CuMemAllocator for Kunlun sleep mode ---------
+
+
+def _mem_allocator_applied(module: ModuleType) -> bool:
+    """Return whether the allocator factory already handles Kunlun."""
+    fn = getattr(module, "get_mem_allocator_instance", None)
+    return fn is None or getattr(fn, "_kunlun_patched", False)
+
+
+def _apply_mem_allocator_patch(module: ModuleType) -> None:
+    """Route Kunlun sleep mode to the CuMemAllocator.
+
+    Upstream picks the sleep-mode allocator by platform: ``is_cuda_alike``
+    gets ``CuMemAllocator`` and ``is_xpu`` gets ``XpuMemAllocator``; every
+    other platform raises.  Kunlun is an out-of-tree platform, so the factory
+    refuses even though the FAKE UVA runtime provides the VMM API that
+    ``CuMemAllocator`` is built on.  Return the CuMem allocator for Kunlun so
+    ``Worker._maybe_get_memory_pool_context`` can pool weights and KV cache.
+    ``Worker`` imports this function by name at module import; the import
+    hook patches the module attribute before that binding happens.
+    """
+    import functools
+
+    original = module.get_mem_allocator_instance
+
+    @functools.wraps(original)
+    def patched():
+        from vllm.platforms import current_platform
+
+        if type(current_platform).__name__ == "KunlunPlatform":
+            from vllm.device_allocator.cumem import CuMemAllocator
+
+            return CuMemAllocator.get_instance()
+        return original()
+
+    patched._kunlun_patched = True
+    module.get_mem_allocator_instance = patched
+    logging.getLogger("vllm_kunlun").info(
+        "[KunlunPlugin] patched device_allocator.get_mem_allocator_instance"
     )
 
 
@@ -847,6 +975,8 @@ DEFAULT_HOOKS = (
         _apply_grammar_bitmask_patch,
     ),
     ("vllm.v1.worker.gpu_worker", _memory_pool_applied, _apply_memory_pool_patch),
+    ("vllm.device_allocator", _mem_allocator_applied, _apply_mem_allocator_patch),
+    ("vllm.v1.engine.core", _sleep_rpc_applied, _apply_sleep_rpc_patch),
     ("vllm.v1.engine.utils", _dp_device_mapping_applied, _apply_dp_device_mapping),
     (
         "vllm.model_executor.warmup.kernel_warmup",

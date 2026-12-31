@@ -294,6 +294,19 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
+    # The prefill kernel behind chunk_scaled_dot_kkt_fwd only accepts fp16
+    # (bf16/fp32 raise "not support dtype").  GRPO rollouts run the model in
+    # bf16 because fp16 overflows in the mamba backward, so feed the kernel
+    # its native precision and convert the outputs back.  Only the rollout
+    # forward is affected; training weights and the backward stay bf16.
+    gdn_orig_dtype = None
+    if q.dtype == torch.bfloat16:
+        gdn_orig_dtype = q.dtype
+        q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
+        g, beta = g.to(torch.float16), beta.to(torch.float16)
+        if initial_state is not None and initial_state.is_floating_point():
+            initial_state = initial_state.to(torch.float16)
+
     if False:
         q = q.contiguous()
         k = k.contiguous()
@@ -334,4 +347,9 @@ def chunk_gated_delta_rule(
         )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")
+    if gdn_orig_dtype is not None:
+        if isinstance(o, torch.Tensor) and o.is_floating_point():
+            o = o.to(gdn_orig_dtype)
+        if isinstance(final_state, torch.Tensor) and final_state.is_floating_point():
+            final_state = final_state.to(gdn_orig_dtype)
     return o, final_state

@@ -62,6 +62,13 @@ class TopKTopPSampler(nn.Module):
         p: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """More optimized implementation for top-k and top-p sampling."""
+        # The FlashInfer/kunlun kernel path always returns None for the
+        # second element.  GRPO rollouts request processed_logits /
+        # processed_logprobs and would otherwise pass raw_logprobs=None to
+        # Sampler.gather_logprobs (torch.topk TypeError), so fall back to the
+        # native path, which computes them, matching upstream forward_cuda.
+        if self.logprobs_mode in ("processed_logits", "processed_logprobs"):
+            return self.forward_native(logits, generators, k, p)
         if (k is None and p is None) or generators:
             if generators:
                 logger.debug_once(
