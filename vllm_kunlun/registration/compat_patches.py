@@ -800,6 +800,46 @@ def _apply_mamba_margin(module: ModuleType) -> None:
     module._kunlun_compact_gdn_margin = True
 
 
+# --- vllm.distributed.kv_transfer.kv_connector: Kunlun Mooncake PD -------
+
+
+def _mooncake_connector_applied(module: ModuleType) -> bool:
+    worker_cls = getattr(module, "MooncakeConnectorWorker", None)
+    if worker_cls is None:
+        return True
+    register_fn = getattr(worker_cls, "register_kv_caches", None)
+    return register_fn is None or getattr(register_fn, "_kunlun_mooncake_patched", False)
+
+
+def _apply_mooncake_connector_patch(module: ModuleType) -> None:
+    if _mooncake_connector_applied(module):
+        return
+    from vllm_kunlun.distributed.mooncake.connector import patch_mooncake_connector
+
+    patch_mooncake_connector(module)
+
+
+def _kunlun_mooncake_factory_applied(module: ModuleType) -> bool:
+    factory = getattr(module, "KVConnectorFactory", None)
+    if factory is None or not hasattr(factory, "register_connector"):
+        return True
+    registry = getattr(factory, "_registry", None)
+    return isinstance(registry, dict) and "KunlunMooncakeConnector" in registry
+
+
+def _apply_kunlun_mooncake_factory_patch(module: ModuleType) -> None:
+    if _kunlun_mooncake_factory_applied(module):
+        return
+    module.KVConnectorFactory.register_connector(
+        "KunlunMooncakeConnector",
+        "vllm_kunlun.distributed.mooncake.connector",
+        "KunlunMooncakeConnector",
+    )
+    logging.getLogger("vllm_kunlun").info(
+        "[KunlunPlugin] registered KunlunMooncakeConnector in KVConnectorFactory"
+    )
+
+
 # (target module, is_applied, apply_patch) triples registered by import_hooks.
 DEFAULT_HOOKS = (
     (
@@ -868,6 +908,16 @@ DEFAULT_HOOKS = (
         "vllm.model_executor.models.deepseek_v2",
         _indexer_applied,
         _apply_indexer_patch,
+    ),
+    (
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector",
+        _mooncake_connector_applied,
+        _apply_mooncake_connector_patch,
+    ),
+    (
+        "vllm.distributed.kv_transfer.kv_connector.factory",
+        _kunlun_mooncake_factory_applied,
+        _apply_kunlun_mooncake_factory_patch,
     ),
 ) + tuple(
     (target, *_v2_hook(kunlun_module, *paths))
