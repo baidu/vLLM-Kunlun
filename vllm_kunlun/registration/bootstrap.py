@@ -226,17 +226,26 @@ def _kunlun_get_memory_info(device=None) -> tuple[int, int]:
     return torch.cuda.mem_get_info(device_index)
 
 
-def patch_memory_info(logger: logging.Logger) -> None:
-    """Install Kunlun's memory-info compatibility function on torch.
+def _kunlun_current_device_index() -> int:
+    """Return the active Kunlun device index via torch_xmlir's CUDA shim."""
+    import torch
 
-    torch_xmlir does not implement ``torch.accelerator.get_memory_info``,
-    which vLLM's memory profiling calls.  Route it to
-    ``torch.cuda.mem_get_info``, which torch_xmlir maps to the Kunlun
-    runtime.
+    return torch.cuda.current_device()
+
+
+def patch_memory_info(logger: logging.Logger) -> None:
+    """Install Kunlun's accelerator compatibility helpers on torch.
+
+    torch_xmlir does not implement ``torch.accelerator.get_memory_info`` or
+    ``torch.accelerator.current_device_index``, which vLLM's memory profiling
+    and V1 KV connectors (such as ``MooncakeConnector``) call.  Route them to
+    ``torch.cuda.mem_get_info`` and ``torch.cuda.current_device``, which
+    torch_xmlir maps to the Kunlun runtime.
     """
     import torch
 
     torch.accelerator.get_memory_info = _kunlun_get_memory_info
+    torch.accelerator.current_device_index = _kunlun_current_device_index
     logger.info("[KunlunPlugin] patched torch.accelerator.get_memory_info")
 
 
