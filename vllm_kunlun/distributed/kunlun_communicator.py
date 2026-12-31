@@ -64,7 +64,11 @@ class KunlunCommunicator(CudaCommunicator):
         pass
 
     @contextmanager
-    def change_state(self, enable, stream):
+    def change_state(
+        self,
+        enable: bool | None = None,
+        stream: "torch.cuda.Stream | None" = None,
+    ):
         """
         A context manager to change the state of the communicator.
         """
@@ -80,7 +84,8 @@ class KunlunCommunicator(CudaCommunicator):
 
         self.stream = stream
         self.disabled = not enable
-        yield
-
-        self.disabled = old_disable
-        self.stream = old_stream
+        try:
+            yield
+        finally:
+            self.disabled = old_disable
+            self.stream = old_stream
