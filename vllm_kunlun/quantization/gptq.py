@@ -58,7 +58,9 @@ class KunlunGPTQConfig(GPTQConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> Union["GPTQLinearMethod", "QuantizeMethodBase"] | None:
         if isinstance(layer, FusedMoE):
-            from .moe_wna16 import MoeWNA16Config
+            from vllm.model_executor.layers.quantization.moe_wna16 import (
+                MoeWNA16Config,
+            )
 
             config = {
                 "quant_method": "gptq",
