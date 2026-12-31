@@ -24,7 +24,7 @@ from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Method
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_kunlun.ops._kunlun_ops import KunlunOps as ops
-from vllm_kunlun.ops.quantization.kernels.quant_ops import dequant_int4
+from vllm_kunlun.quantization.kernels.quant_ops import dequant_int4
 
 
 def convert_awq_tensor_for_kunlun(
